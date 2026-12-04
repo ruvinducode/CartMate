@@ -215,13 +215,73 @@ graph TD
 
 ### Module Responsibilities and Data Flow
 - **`main.py`:** Central coordinator. Instantiates subsystem bridges, executes the 10 Hz control loop, manages state transitions (`WAITING_FOR_WAYPOINTS` $\to$ `INITIAL_LAUNCH` $\to$ `NAVIGATION` $\to$ `OBSTACLE_AVOIDANCE` $\to$ `REACHED` $\to$ `CAMERA_INSPECTION` $\to$ `ARM_PICK` $\to$ `NEXT_WAYPOINT`), updates telemetry, and coordinates clean shutdown.
-- **`config.py`:** Centralized system parameters including physical chassis geometry (`WHEEL_RADIUS = 0.065 m`, `TRACK_WIDTH = 0.380 m`), safety thresholds (`ULTRASONIC_STOP_DIST_CM = 20.0`), velocity limits, and network endpoints.
+- **`config.py`:** Centralized system parameters including physical chassis geometry (`WHEEL_RADIUS = 0.04 m`, `TRACK_WIDTH = 0.311 m`), safety thresholds (`ULTRASONIC_STOP_DIST_CM = 20.0`), velocity limits, and network endpoints.
 - **`communication/mqtt_client.py`:** Non-blocking Paho MQTT client subscribing to order dispatches and parsing structured waypoint lists containing shelf IDs, target coordinates $(x, y, \theta)$, and item manifests.
 - **`monitoring/web_visualizer.py`:** Multi-threaded native HTTP server running on port 8080 rendering a live WebGL/Canvas HUD displaying real-time LiDAR point clouds, the robot footprint, heading vectors, waypoint markers, and live decision logs.
 
 ---
 
-## 8. Hardware Architecture
+## 8. Physical Chassis Dimensions & Sensor Placement
+
+> [!NOTE]
+> Values marked **measured** were physically measured on 2026-11-22 and supersede previous nominal estimates. Values marked **approx.** are tape-measure approximations with potential ±5–10 mm error. Values marked **estimated** have not been precision-confirmed.
+
+### A. Cart Body Dimensions
+
+Coordinate convention:
+- **X+** = Forward direction of cart travel
+- **X−** = Rear
+- **Y+** = Cart's left side
+- **Y−** = Cart's right side
+- **Y = 0** = Cart longitudinal centerline
+
+| Parameter | Symbol | Value | Status | Description |
+| :--- | :---: | ---: | :---: | :--- |
+| Front Overhang | `x_f` | **0.31 m** | approx. | Rear drive axle centerline → frontmost edge of cart |
+| Rear Overhang | `x_r` | **0.08 m** | approx. | Rear drive axle centerline → rearmost edge of cart |
+| Total Cart Length | — | 0.39 m | derived | `x_f + x_r` = 0.31 + 0.08 m |
+| Total Outside Width | — | **0.31 m** | approx. | Outside edge to outside edge of cart frame |
+
+### B. Drive Wheel Measurements
+
+| Parameter | Symbol | Value | Status | Description |
+| :--- | :---: | ---: | :---: | :--- |
+| Wheel Radius | `r` | **0.040 m** | measured | Physically measured radius of each rear drive wheel |
+| Track Width | `d` | **0.311 m** | measured | Center-to-center distance between left and right rear drive wheels |
+
+> [!IMPORTANT]
+> **Track Width** (`d = 0.311 m`) is the kinematic parameter used in differential-drive odometry.
+> It is **not** the same as the total outside cart width (0.31 m), which measures the outer cart frame edges.
+> The track width has not been calibrated against multi-revolution spin tests; small effective track-width errors accumulate as heading drift over distance.
+>
+> These parameters are used by encoder-based odometry and differential-drive kinematics. Their runtime impact depends on which modules are active. The primary LiDAR scan-matching localizer does not directly depend on these wheel geometry values.
+
+**Drive configuration:**
+- Two independently driven rear wheels (differential drive); no physical steering rack.
+- Two front free-swiveling caster wheels.
+
+### C. RPLiDAR A1 Placement
+
+| Parameter | Value | Reference Point | Status |
+| :--- | ---: | :--- | :---: |
+| LiDAR X Offset | +0.24 m | Forward from rear drive axle centerline | approx. |
+| LiDAR Y Offset | 0.00 m | Cart longitudinal centerline | estimated |
+| LiDAR vs Cart Geometric Center | +0.13 m | LiDAR is forward of cart geometric center | approx. |
+
+> [!WARNING]
+> The +0.24 m (rear-axle reference) and +0.13 m (geometric center reference) use **different reference points** and must not be combined or confused.
+>
+> LiDAR Y offset of 0.00 m is an **estimate** only — lateral offset has not been precision-confirmed with calipers.
+>
+> Scan angles 170°–190° are excluded from obstacle detection to suppress reflections off the Raspberry Pi chassis frame.
+
+**Software configuration & sensor coverage:**
+- LiDAR obstacle detection uses a 0.20 m emergency threshold in the monitored scan sectors. Scan angles 170°–190° are excluded due to rear-frame interference. Four ultrasonic sensors provide additional front-facing proximity protection. Full 360-degree obstacle-stop coverage is not established.
+- Front corridor half-width: `0.32 m` (±32 cm, 64 cm total)
+
+---
+
+## 9. Hardware Architecture
 
 ```mermaid
 graph LR
@@ -234,9 +294,9 @@ graph LR
     end
 
     subgraph Pi5_Interfaces["Raspberry Pi 5 Main Controller"]
-        RPi5 --- USB0["USB 2.0 Port (/dev/ttyUSB0)"]
-        RPi5 --- USB1["USB 3.0 Port (/dev/ttyACM0)"]
-        RPi5 --- USB2["USB 2.0 Port (/dev/ttyUSB1)"]
+        RPi5 --- USB0["USB Port (Observed: /dev/ttyUSB0)"]
+        RPi5 --- USB1["USB Port (Observed: /dev/ttyACM0)"]
+        RPi5 --- USB2["USB Port (Observed: /dev/ttyUSB1)"]
         RPi5 --- CSI["CSI-2 Camera Port"]
         RPi5 --- GPIO["40-Pin GPIO Header"]
         RPi5 --- I2C["I2C Bus 1 (GPIO 2, 3)"]
@@ -258,9 +318,17 @@ graph LR
     end
 ```
 
+> [!NOTE]
+> **Serial Device Path Mapping:**
+> - `/dev/ttyACM0` — currently observed Arduino Uno device path.
+> - `/dev/ttyUSB0` — currently observed RPLiDAR device path.
+> - `/dev/ttyUSB1` — ESP32 device path reported in the current setup, if applicable.
+>
+> These are observed device mappings resulting from Linux USB enumeration, not guaranteed permanent physical-port assignments.
+
 ---
 
-## 9. Hardware Components
+## 10. Hardware Components
 
 | Hardware Component | Functional Purpose | Software Controller | Hardware Interface | Operational Role |
 | :--- | :--- | :--- | :--- | :--- |
@@ -268,18 +336,18 @@ graph LR
 | **Slamtec RPLiDAR A1** | 360° 2D Laser Distance Measurement | `navigation/obstacle_detector.py` | USB-to-UART Serial (`/dev/ttyUSB0`) | Provides 360° point clouds up to 8m for collision detection, mapping, and shelf alignment. |
 | **Arduino Uno** | Real-Time Motor Actuation Co-Processor | `hardware/arduino_bridge.py`, `arduino_controller.ino` | USB Serial (`/dev/ttyACM0`) | Generates PWM signals for motor drivers, monitors watchdog timer, and executes stop commands. |
 | **BTS7960 High-Power Drivers (x2)** | Dual Half-Bridge Motor Amplification | `arduino_controller.ino` | Arduino Digital PWM Pins (~5, ~6, ~3, ~11) | Drives high-current 12V DC motors with forward/reverse direction control and deadband protection. |
-| **12V DC Geared Motors (x2)** | Differential Chassis Propulsion | `navigation/kinematics.py` | BTS7960 Motor Terminals | Differential drive locomotion responsible for forward/reverse travel and in-place pivoting. |
+| **12V DC Geared Motors (x2)** | Differential Chassis Propulsion | `navigation/kinematics.py` | BTS7960 Motor Terminals | Two independently controlled rear drive wheels provide differential-drive propulsion. The current Arduino TURN_LEFT and TURN_RIGHT commands produce forward-curving turns using different motor speeds. In-place pivoting is not established as a supported command behaviour. |
 | **ESP32 Microcontroller** | Robotic Arm Motion Execution | `hardware/esp32_arm_bridge.py` | USB Serial (`/dev/ttyUSB1`) / Wi-Fi MQTT | Coordinates multi-axis robotic arm picking trajectories upon shelf arrival. |
 | **Raspberry Pi Camera Module** | Computer Vision & Visual Verification | `integration/product_detection_service.py` | 22-Pin MIPI CSI-2 Ribbon Cable | Captures high-resolution frames for YOLOv8 object detection and QR code decoding. |
 | **Load Cell & HX711 Module** | Mass Measurement & Verification | `integration/ProductDetection/hx711_scale.py` | GPIO 5 (Data DT), GPIO 6 (Clock SCK) | Weighs collected merchandise to ensure correct product selection and detect shrinkage. |
 | **SSD1306 0.96" OLED Display** | Customer Interface & OTP Display | `integration/ProductDetection/cart_otp_display.py` | I2C Bus 1 (SDA GPIO 2, SCL GPIO 3, Addr `0x3C`) | Displays 6-digit order verification OTP for customer authentication at pickup. |
 | **MPU6050 / BNO055 IMU** *(Scaffolded)* | Chassis Heading & Inertial Odometry | `hardware/imu_sensor.py` | I2C Bus 1 (Address `0x68` / `0x28`) | Measures angular velocity and heading orientation (*Scaffolded interface*). |
-| **Ultrasonic Sensors (HC-SR04)** *(Planned)* | Close-Proximity Bumper Detection | `communication/serial_bridge.py` | Arduino Digital I/O Pins | Detects low-profile obstacles below the LiDAR scanning plane (*Scaffolded in config*). |
+| **Ultrasonic Sensors (HC-SR04 x4)** | Close-Proximity Front Detection | `hardware/arduino_bridge.py`, `arduino_controller.ino` | Arduino Digital I/O Pins | Installed — four front-facing HC-SR04 sensors; Arduino firmware includes sensor acquisition and proximity protection. No rear-facing ultrasonic coverage. |
 | **12V Power Distribution System** | System Power Supply | Hardware Circuitry | Direct Wiring & 5V 5A Step-Down Buck | Powers high-drain DC motors and steps down voltage to power the Raspberry Pi 5. |
 
 ---
 
-## 10. Communication Architecture
+## 11. Communication Architecture
 
 ```mermaid
 sequenceDiagram
@@ -336,7 +404,7 @@ sequenceDiagram
 
 ---
 
-## 11. System Workflow
+## 12. System Workflow
 
 ```mermaid
 flowchart TD
@@ -406,7 +474,7 @@ flowchart TD
 
 ---
 
-## 12. Project Directory Structure
+## 13. Project Directory Structure
 
 ```
 /home/ruvi/cartmate/
@@ -485,7 +553,7 @@ flowchart TD
 
 ---
 
-## 13. Installation and Setup
+## 14. Installation and Setup
 
 ### Hardware Prerequisites
 1. **Raspberry Pi 5 (4GB RAM)** running Raspberry Pi OS (64-bit Debian Bookworm).
@@ -542,7 +610,7 @@ python3 -c "import serial, paho.mqtt.client, cv2, ultralytics; print('✅ All de
 
 ---
 
-## 14. Configuration
+## 15. Configuration
 
 The configuration parameters are centralized in `config.py` and can be adjusted directly or overridden using environment variables:
 
@@ -551,9 +619,9 @@ The configuration parameters are centralized in `config.py` and can be adjusted 
 SERIAL_PORT = os.getenv("CARTMATE_SERIAL_PORT", "/dev/ttyACM0")  # Arduino Uno Port
 SERIAL_BAUDRATE = 115200
 
-# Physical Robot Geometry (in meters)
-WHEEL_RADIUS = 0.065          # 6.5 cm radius wheel
-TRACK_WIDTH = 0.380           # 38.0 cm track width between left and right wheels
+# Physical Robot Geometry (in meters) — values physically measured 2026-11-22
+WHEEL_RADIUS = 0.04           # 4.0 cm drive-wheel radius (measured)
+TRACK_WIDTH = 0.311           # 31.1 cm center-to-center track width between rear drive wheels (measured)
 ENCODER_TPR = 1920            # Ticks Per Revolution
 
 # Safety Thresholds
@@ -574,7 +642,7 @@ IMU_I2C_ADDRESS = 0x68
 
 ---
 
-## 15. Running the Application
+## 16. Running the Application
 
 ### 1. Pre-Flight Hardware Inspection
 Ensure all USB devices and sensors are detected:
@@ -641,7 +709,7 @@ To stop the application, press `Ctrl+C` in the terminal. The shutdown sequence:
 
 ---
 
-## 16. Testing and Validation
+## 17. Testing and Validation
 
 A suite of unit and hardware-in-the-loop diagnostic tests is located in `tests/`:
 
@@ -701,7 +769,7 @@ python3 tests/test_fix_verification.py
 
 ---
 
-## 17. Troubleshooting
+## 18. Troubleshooting
 
 | Symptom | Probable Cause | Corrective Action |
 | :--- | :--- | :--- |
@@ -716,7 +784,7 @@ python3 tests/test_fix_verification.py
 
 ---
 
-## 18. Current Implementation Status
+## 19. Current Implementation Status
 
 | System Feature / Component | Status | Implementation Details |
 | :--- | :---: | :--- |
@@ -740,12 +808,12 @@ python3 tests/test_fix_verification.py
 | **Articulated Arm Inverse Kinematics** | **Partially Implemented** | High-level execution bridge is operational; low-level joint trajectory planning executes on the ESP32. |
 | **Full 2D SLAM (Gmapping / Cartographer)** | **Planned** | Framework provides scan matching and local mapping; persistent occupancy grid SLAM interface is scaffolded (`localization_interface.py`). |
 | **IMU Sensor Heading Fusion** | **Planned** | I2C registers and odometry fusion methods are defined; sensor driver file is scaffolded (`hardware/imu_sensor.py`). |
-| **Ultrasonic Proximity Bumpers** | **Planned** | Config parameters and serial frames defined; physical sensor hardware integration is pending. |
+| **Ultrasonic Proximity Bumpers** | **Installed (Front)** | Installed — four front-facing HC-SR04 sensors; Arduino firmware includes sensor acquisition and proximity protection. No rear-facing ultrasonic coverage. |
 | **Cart Fleet Health Supervisor** | **Planned** | Emergency protocol defined in MQTT client; autonomous battery monitoring interface is scaffolded (`safety_supervisor.py`). |
 
 ---
 
-## 19. Future Improvements
+## 20. Future Improvements
 1. **Full 2D/3D SLAM Graph Optimization:** Integrate Cartographer SLAM on the Raspberry Pi 5 to generate persistent global occupancy grid maps with loop closure across large retail stores.
 2. **Dynamic Obstacle Costmaps & Global Replanning:** Implement $A^*$ or TEB (Timed Elastic Band) local planners to calculate continuous collision-free trajectories around moving shoppers.
 3. **Hardware Wheel Encoder PID Integration:** Flash updated Arduino firmware with interrupt-driven optical encoder feedback to maintain precise wheel RPM regulation on uneven surfaces.
@@ -755,7 +823,7 @@ python3 tests/test_fix_verification.py
 
 ---
 
-## 20. License / Research Project Information
+## 21. License / Research Project Information
 
 **CartMate – Autonomous Smart Retail Cart System** is developed as a **Final-Year University Capstone Research Project** in Robotics, Mechatronics, and Embedded Software Engineering.
 

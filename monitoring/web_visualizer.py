@@ -161,6 +161,33 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       box-shadow: 0 0 20px rgba(255,51,102,.3);
     }
 
+    #emergency-wrap {
+      flex-shrink: 0;
+      padding: 12px 16px;
+      border-top: 1px solid var(--border);
+      background: rgba(255,51,102,0.07);
+    }
+    #emergency-status {
+      display:block; margin-bottom:9px;
+      font-family:'JetBrains Mono',monospace;
+      font-size:.82rem; font-weight:700; color:var(--green);
+    }
+    #emergency-status.active { color:var(--red); }
+    .emergency-map-actions { display:flex; gap:10px; }
+    .emergency-map-actions button {
+      flex:1; padding:11px 8px; border-radius:9px;
+      font-family:'JetBrains Mono',monospace;
+      font-size:.82rem; font-weight:800; cursor:pointer;
+    }
+    #map-emergency-stop {
+      color:white; background:#c90032; border:1px solid var(--red);
+    }
+    #map-emergency-reset {
+      color:var(--green); background:rgba(56,239,125,.1);
+      border:1px solid var(--green);
+    }
+    #map-emergency-reset:disabled { opacity:.35; cursor:not-allowed; }
+
     /* --- SIDEBAR --- */
     .sidebar { display:flex; flex-direction:column; gap:14px; overflow-y:auto; height:calc(100vh - 84px); }
     .card {
@@ -298,6 +325,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <!-- Cancel Navigation Button (visible during active orders) -->
     <div id="cancel-wrap">
       <button id="cancel-btn" onclick="cancelNavigation()">⛔ CANCEL NAVIGATION (CLEAR SHELF)</button>
+    </div>
+
+    <div id="emergency-wrap">
+      <span id="emergency-status">● SAFETY SYSTEM READY</span>
+      <div class="emergency-map-actions">
+        <button id="map-emergency-stop" onclick="triggerEmergencyStop()">🚨 EMERGENCY STOP</button>
+        <button id="map-emergency-reset" onclick="resetEmergencyStop()" disabled>RESET EMERGENCY STOP</button>
+      </div>
     </div>
   </div>
 
@@ -499,6 +534,28 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   let pose = { x:0, y:0, theta:0 };
   let cancelled = false;
   let lastOrderId = null;
+
+  async function triggerEmergencyStop() {
+    try {
+      const res = await fetch('/api/emergency-stop', { method: 'POST' });
+      if (!res.ok) console.error('Emergency-stop request rejected:', res.status);
+    } catch(e) {
+      console.error('Emergency-stop request failed:', e);
+      const statusEl = document.getElementById('emergency-status');
+      if (statusEl) statusEl.textContent = '⚠️ EMERGENCY STOP API FAILED';
+    }
+  }
+
+  async function resetEmergencyStop() {
+    try {
+      const res = await fetch('/api/reset-emergency-stop', { method: 'POST' });
+      if (!res.ok) console.warn('Emergency-stop reset request rejected.');
+    } catch(e) {
+      console.error('Emergency-stop reset request failed:', e);
+      const statusEl = document.getElementById('emergency-status');
+      if (statusEl) statusEl.textContent = '⚠️ RESET API FAILED';
+    }
+  }
 
   async function cancelNavigation() {
     try {
@@ -704,6 +761,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       if (!res.ok) throw new Error();
       const data = await res.json();
 
+      const emergencyActive = data.emergency_stop_active === true;
+      const emergencyStatus = document.getElementById('emergency-status');
+      const emergencyReset = document.getElementById('map-emergency-reset');
+
+      emergencyStatus.textContent = emergencyActive
+        ? '🚨 EMERGENCY STOP LATCHED — CART LOCKED'
+        : '● SAFETY SYSTEM READY';
+      emergencyStatus.classList.toggle('active', emergencyActive);
+      emergencyReset.disabled = !emergencyActive;
+
       // Reset cancelled state when active order waypoints arrive
       if (data.waypoints && data.waypoints.length > 0 && data.current_action !== "CANCELLED" && data.order_id !== "CANCELLED") {
         cancelled = false;
@@ -722,6 +789,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById('conn-text').textContent = 'Connecting...';
     }
   }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.code !== 'Space' || e.repeat) return;
+    const tag = e.target?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) return;
+    e.preventDefault();
+    triggerEmergencyStop();
+  });
 
   setInterval(fetchTelemetry, 100); // 10 Hz
 </script>
@@ -897,6 +972,32 @@ COMMANDS_HTML_TEMPLATE = r"""<!DOCTYPE html>
       box-shadow: 0 0 22px rgba(255,51,102,0.35);
     }
 
+    .emergency-panel {
+      display:flex; align-items:center; justify-content:space-between;
+      gap:14px; flex-wrap:wrap; padding:14px 18px;
+      border:1px solid rgba(255,51,102,.35);
+      border-radius:12px; background:rgba(255,51,102,.07);
+    }
+    .emergency-status {
+      font-family:'JetBrains Mono',monospace; font-weight:700;
+      color:var(--green); font-size:.85rem;
+    }
+    .emergency-status.active { color:var(--red); }
+    .emergency-actions { display:flex; gap:10px; flex-wrap:wrap; }
+    .emergency-btn {
+      padding:11px 18px; border-radius:9px;
+      font-family:'JetBrains Mono',monospace; font-weight:800;
+      cursor:pointer; letter-spacing:.5px;
+    }
+    .emergency-stop-btn {
+      color:white; background:#c90032; border:1px solid #ff3366;
+    }
+    .emergency-reset-btn {
+      color:var(--green); background:rgba(56,239,125,.1);
+      border:1px solid var(--green);
+    }
+    .emergency-reset-btn:disabled { opacity:.35; cursor:not-allowed; }
+
     /* --- METRICS & COMPASS GRID --- */
     .grid-main {
       display: grid;
@@ -1050,6 +1151,15 @@ COMMANDS_HTML_TEMPLATE = r"""<!DOCTYPE html>
     <button class="cockpit-cancel-btn" id="cockpitCancelBtn" onclick="cockpitCancel()">⛔ CANCEL MISSION</button>
   </div>
 
+  <!-- EMERGENCY STOP CONTROLS -->
+  <div class="emergency-panel">
+    <span id="cockpitEmergencyStatus" class="emergency-status">● SAFETY SYSTEM READY</span>
+    <div class="emergency-actions">
+      <button class="emergency-btn emergency-stop-btn" onclick="triggerEmergencyStop()">🚨 EMERGENCY STOP</button>
+      <button class="emergency-btn emergency-reset-btn" id="cockpitResetBtn" onclick="resetEmergencyStop()" disabled>RESET EMERGENCY STOP</button>
+    </div>
+  </div>
+
   <!-- MAIN METRICS GRID -->
   <div class="grid-main">
 
@@ -1190,6 +1300,25 @@ COMMANDS_HTML_TEMPLATE = r"""<!DOCTYPE html>
     updateHero('CANCELLED', 0, 0, false, null);
   }
 
+  async function triggerEmergencyStop() {
+    try {
+      await fetch('/api/emergency-stop', { method: 'POST' });
+      appendLog('EMERGENCY STOP', 'Emergency stop requested by operator.');
+    } catch(e) {
+      appendLog('STOP ERROR', 'Could not contact the emergency-stop endpoint.');
+    }
+  }
+
+  async function resetEmergencyStop() {
+    try {
+      const res = await fetch('/api/reset-emergency-stop', { method: 'POST' });
+      if (!res.ok) appendLog('RESET REJECTED', 'Emergency stop is not active or reset was rejected.');
+      else appendLog('RESET REQUESTED', 'Waiting for Arduino reset confirmation.');
+    } catch(e) {
+      appendLog('RESET ERROR', 'Could not contact the reset endpoint.');
+    }
+  }
+
   function updateHero(action, dist, angleErr, isBlocked, activeWp) {
     const card = document.getElementById('heroCard');
     const icon = document.getElementById('heroIcon');
@@ -1285,6 +1414,15 @@ COMMANDS_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const res = await fetch('/api/telemetry');
       if (!res.ok) throw new Error();
       const data = await res.json();
+
+      const emergencyActive = data.emergency_stop_active === true;
+      const emergencyStatus = document.getElementById('cockpitEmergencyStatus');
+      const emergencyReset = document.getElementById('cockpitResetBtn');
+      emergencyStatus.textContent = emergencyActive
+        ? '🚨 EMERGENCY STOP LATCHED — CART LOCKED'
+        : '● SAFETY SYSTEM READY';
+      emergencyStatus.classList.toggle('active', emergencyActive);
+      emergencyReset.disabled = !emergencyActive;
 
       const waypoints = data.waypoints || [];
       const activeIdx = data.active_waypoint_index ?? 0;
@@ -1390,6 +1528,14 @@ COMMANDS_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
   }
 
+  document.addEventListener('keydown', (e) => {
+    if (e.code !== 'Space' || e.repeat) return;
+    const tag = e.target?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) return;
+    e.preventDefault();
+    triggerEmergencyStop();
+  });
+
   setInterval(fetchCockpitTelemetry, 100); // 10 Hz
 </script>
 </body>
@@ -1401,6 +1547,64 @@ COMMANDS_HTML_TEMPLATE = r"""<!DOCTYPE html>
 # ==============================================================================
 _navigation_cancelled = False
 _cancel_lock = threading.Lock()
+
+# Emergency-stop safety state shared by the browser and main.py
+_emergency_stop_latched = False
+_emergency_stop_reset_requested = False
+_emergency_stop_generation = 0
+_emergency_stop_lock = threading.Lock()
+
+
+def request_emergency_stop():
+    """Latch a new emergency-stop request."""
+    global _emergency_stop_latched
+    global _emergency_stop_reset_requested, _emergency_stop_generation
+    with _emergency_stop_lock:
+        _emergency_stop_generation += 1
+        _emergency_stop_latched = True
+        _emergency_stop_reset_requested = False
+
+
+def is_emergency_stop_active():
+    with _emergency_stop_lock:
+        return _emergency_stop_latched
+
+
+def get_emergency_stop_generation():
+    """Return the current emergency-stop generation counter."""
+    with _emergency_stop_lock:
+        return _emergency_stop_generation
+
+
+def request_emergency_stop_reset():
+    """Request a reset; main.py must reset the Arduino before confirming it."""
+    global _emergency_stop_reset_requested
+    with _emergency_stop_lock:
+        if not _emergency_stop_latched:
+            return False
+        _emergency_stop_reset_requested = True
+        return True
+
+
+def consume_emergency_stop_reset_request():
+    """Atomically consume a reset request and capture its generation."""
+    global _emergency_stop_reset_requested
+    with _emergency_stop_lock:
+        requested = _emergency_stop_reset_requested
+        generation = _emergency_stop_generation
+        _emergency_stop_reset_requested = False
+        return requested, generation
+
+
+def confirm_emergency_stop_reset(expected_generation):
+    """Release the latch only if no newer stop request has arrived."""
+    global _emergency_stop_latched, _emergency_stop_reset_requested
+    with _emergency_stop_lock:
+        if _emergency_stop_generation != expected_generation:
+            return False
+        _emergency_stop_latched = False
+        _emergency_stop_reset_requested = False
+        return True
 
 def is_navigation_cancelled():
     """Returns True if user cancelled navigation from either browser window."""
@@ -1449,7 +1653,9 @@ class TelemetryDataStore:
 
     def get_json(self):
         with self.lock:
-            return json.dumps(self.data)
+            data = dict(self.data)
+        data["emergency_stop_active"] = is_emergency_stop_active()
+        return json.dumps(data)
 
 telemetry_store = TelemetryDataStore()
 
@@ -1500,6 +1706,33 @@ class CustomHTTPHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_POST(self):
         global _navigation_cancelled
+
+        if self.path == "/api/emergency-stop":
+            request_emergency_stop()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(b'{"status":"emergency_stop_requested"}')
+            print("EMERGENCY STOP requested from browser.")
+            return
+
+        if self.path == "/api/reset-emergency-stop":
+            accepted = request_emergency_stop_reset()
+            self.send_response(202 if accepted else 409)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            response = (
+                b'{"status":"reset_requested"}'
+                if accepted else
+                b'{"status":"emergency_stop_not_active"}'
+            )
+            self.wfile.write(response)
+            if accepted:
+                print("Emergency-stop reset requested from browser.")
+            return
+
         if self.path == "/api/cancel":
             with _cancel_lock:
                 _navigation_cancelled = True
@@ -1528,7 +1761,7 @@ class WebVisualizer:
     def start(self):
         try:
             socketserver.TCPServer.allow_reuse_address = True
-            self.server = socketserver.TCPServer((self.host, self.port), CustomHTTPHandler)
+            self.server = socketserver.ThreadingTCPServer((self.host, self.port), CustomHTTPHandler)
             self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
             self.thread.start()
             print(f"🌐 [Web HUD] Live at http://10.104.67.204:{self.port}")

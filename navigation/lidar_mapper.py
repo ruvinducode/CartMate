@@ -102,8 +102,11 @@ class LidarMapper:
 
     def align_shelf_target(self, target_x, target_y=0.0, shelf_id="SHELF", search_radius=0.75):
         """
-        Verifies if physical LiDAR points exist near the App's target coordinates.
-        Refines target coordinates in 2D space while preserving original coordinates when unclustered.
+        Computes a NON-AUTHORITATIVE LiDAR cluster hint near the App's target coordinates.
+
+        IMPORTANT (P2): The returned centroid (`hint_x`/`hint_y`, also mirrored in `x`/`y`
+        for visualization backward compatibility) is strictly an observational hint for UI/
+        diagnostics and MUST NEVER overwrite the active immutable MQTT navigation target.
         """
         with self.lock:
             pts = list(self.world_points)
@@ -115,29 +118,37 @@ class LidarMapper:
                 nearby_pts.append((wx, wy))
 
         if len(nearby_pts) >= 4:
-            # Physical shelf detected by LiDAR in real-time
+            # Physical cluster observed by LiDAR near target (non-authoritative hint)
             avg_x = sum(p[0] for p in nearby_pts) / len(nearby_pts)
             avg_y = sum(p[1] for p in nearby_pts) / len(nearby_pts)
-            
+            hint_x = round(avg_x, 2)
+            hint_y = round(avg_y, 2)
+
             result = {
                 "shelf_id": shelf_id,
-                "x": round(avg_x, 2),
-                "y": round(avg_y, 2),
-                "original_x": target_x,
-                "original_y": target_y,
+                "x": hint_x,
+                "y": hint_y,
+                "hint_x": hint_x,
+                "hint_y": hint_y,
+                "original_x": float(target_x),
+                "original_y": float(target_y),
                 "confirmed": True,
-                "pts_count": len(nearby_pts)
+                "authoritative": False,
+                "pts_count": len(nearby_pts),
             }
         else:
-            # Target is still beyond immediate LiDAR cluster or unobstructed
+            # No dense cluster near target
             result = {
                 "shelf_id": shelf_id,
-                "x": target_x,
-                "y": target_y,
-                "original_x": target_x,
-                "original_y": target_y,
+                "x": float(target_x),
+                "y": float(target_y),
+                "hint_x": None,
+                "hint_y": None,
+                "original_x": float(target_x),
+                "original_y": float(target_y),
                 "confirmed": False,
-                "pts_count": len(nearby_pts)
+                "authoritative": False,
+                "pts_count": len(nearby_pts),
             }
 
         with self.lock:
@@ -154,7 +165,7 @@ class LidarMapper:
                 "aligned_shelves": dict(self.aligned_shelves)
             }
 
-    def save_map_image(self, file_path="map.png", cart_pose=None, waypoints=None, active_idx=0):
+    def save_map_image(self, file_path="map.png", cart_pose=None, waypoints=None, active_idx=0, planned_path=None):
         """Renders 2D Map image to disk using Matplotlib"""
         if not HAS_MATPLOTLIB:
             return
@@ -210,8 +221,14 @@ class LidarMapper:
                 ax.text(wx + 0.1, wy + 0.1, f"{shelf_id}", color=color, fontsize=10, weight='bold')
 
                 if is_active:
-                    # Draw trajectory path line from Cart to active target
-                    ax.plot([cx, wx], [cy, wy], '--', color='#ff3366', alpha=0.8, linewidth=1.5, label='Active Path')
+                    # Draw reference straight M-Line from Cart to active target
+                    ax.plot([cx, wx], [cy, wy], '--', color='#ff3366', alpha=0.5, linewidth=1.2, label='Target Line')
+
+        if planned_path and len(planned_path) >= 2:
+            pxs = [p[0] for p in planned_path]
+            pys = [p[1] for p in planned_path]
+            ax.plot(pxs, pys, '-', color='#00e5ff', alpha=0.95, linewidth=2.4, label='A* Planned Path')
+            ax.scatter(pxs[1:-1], pys[1:-1], s=28, c='#00e5ff', edgecolors='white', zorder=5)
 
         # Dynamic bounding box: Ensure all shelves and cart are visible
         all_xs = [cx - 2.0, cx + 2.0]
