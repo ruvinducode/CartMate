@@ -63,7 +63,7 @@ COMMAND_TIMEOUT_SEC = 0.5        # Stop motors if no new command received within
 
 # 3-Zone Ultrasonic + LiDAR Hybrid Obstacle Recovery
 ULTRASONIC_AVOIDANCE_ENABLED = True          # Zone 2: Early turn-bypass using virtual obstacle memory
-ULTRASONIC_AVOID_DIST_CM = 32.0              # Center-front (F, L) trigger (catches chair legs/crossbars early before <=20cm)
+ULTRASONIC_AVOID_DIST_CM = 24.0              # Center-front (F, L) trigger (avoids stamping virtual walls at 25-32cm that block curved turns; LiDAR already avoids early at 72cm)
 ULTRASONIC_CORNER_AVOID_DIST_CM = 15.0       # Outer-corner (B, R) trigger (ignores distant side walls)
 ULTRASONIC_REVERSE_ESCAPE_ENABLED = True     # Zone 3: Controlled reverse escape when <= 7cm
 ULTRASONIC_REVERSE_CLEAR_CM = 20.0           # Reverse until front ultrasonic clears >= 20cm
@@ -83,8 +83,9 @@ CORRIDOR_MAX_OFFSET_M = 0.55                 # Maximum lateral excursion allowed
 CORRIDOR_MAX_HEADING_DEG = 40.0              # Gentle heading limit relative to M-Line (compact side-step)
 CORRIDOR_AVOID_COMMIT_SEC = 0.80             # Commit lock preventing TURN_RIGHT <-> TURN_LEFT flip-flop
 RUNTIME_TURNING_RADIUS_M = 0.45              # Matches physical PWM 190/90 differential turn radius (~0.435m)
-RUNTIME_TURN_ARC_LENGTH_M = 0.30             # Per-step curved lookahead arc length (2.8x 500ms watchdog travel)
-RUNTIME_STRAIGHT_LOOKAHEAD_M = 0.72          # Early straight lookahead (starts gentle side-step before <=20cm lock)
+RUNTIME_TURN_ARC_LENGTH_M = 0.30             # Proactive turn lookahead arc (~38 deg; prevents cutting into beside chairs; tight gaps use verified 0.16m fallback!)
+RUNTIME_STRAIGHT_LOOKAHEAD_M = 0.62          # Proactive straight lookahead (~0.96m ahead of rear axle; gives room to curve around obstacles BEFORE getting nose-to-nose!)
+RUNTIME_COVERAGE_MARGIN_M = 0.035            # 3.5cm physical safety buffer on all 4 sides (7cm total width margin) for passable chair/aisle gaps
 RUNTIME_NORMAL_REVERSE_MIN_M = 0.50          # Normal emergency reverse clearance minimum (50cm)
 RUNTIME_NORMAL_REVERSE_MAX_M = 1.00          # Normal obstacle reverse target ceiling (50cm - 100cm)
 RUNTIME_HARD_MAX_REVERSE_M = 2.00            # Absolute hard maximum reverse per escape (2m; never 10m!)
@@ -100,7 +101,7 @@ GLOBAL_OFF_PATH_REPLAN_M = 0.22              # Immediate replan after ultrasonic
 # ==========================================
 # 4. MQTT & BACKEND COMMUNICATION
 # ==========================================
-MQTT_BROKER_HOST = os.getenv("MQTT_HOST", "10.216.226.54")
+MQTT_BROKER_HOST = os.getenv("MQTT_HOST", "10.195.31.54")
 MQTT_BROKER_PORT = int(os.getenv("MQTT_PORT", 1883))
 MQTT_CLIENT_ID = "cartmate_pi5_core"
 

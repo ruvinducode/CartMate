@@ -66,8 +66,8 @@ class ScanMatcher2D:
         max_rmse: float = 0.12,
         degeneracy_min_eigenvalue: float = 5.0,
         degeneracy_condition_threshold: float = 100.0,
-        max_plausible_dx: float = 0.28,
-        max_plausible_dy: float = 0.28,
+        max_plausible_dx: float = 0.35,
+        max_plausible_dy: float = 0.35,
         max_plausible_dtheta_deg: float = 60.0,
         filter_chassis_self_returns: bool = True,
         cart_dimensions: Optional[CartDimensions] = None,
@@ -274,8 +274,15 @@ class ScanMatcher2D:
             nn_indices = np.argmin(dists, axis=-1)
             nn_distances = np.min(dists, axis=-1)
 
-            # Filter correspondences by distance and normal validity
-            corr_mask = (nn_distances < self.max_correspondence_dist) & ref_normal_valid[nn_indices]
+            # Coarse-to-fine correspondence radius: widen capture basin to 0.75m on early
+            # iterations (0..3) so fast turns or lag spikes converge cleanly, then tighten
+            # to strict `self.max_correspondence_dist` (0.40m) for fine convergence & validation.
+            eff_corr_dist = (
+                max(self.max_correspondence_dist, 0.75)
+                if iteration < 4
+                else self.max_correspondence_dist
+            )
+            corr_mask = (nn_distances < eff_corr_dist) & ref_normal_valid[nn_indices]
             n_matched = int(np.sum(corr_mask))
 
             if n_matched < self.min_inliers:

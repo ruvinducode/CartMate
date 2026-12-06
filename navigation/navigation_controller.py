@@ -363,6 +363,7 @@ class NavigationController:
         self.lidar_reversing_active: bool = False
         self.non_reverse_step_streak: int = 0
         self.reverse_escape_start_pose: Optional[Tuple[float, float]] = None
+        self.reverse_escape_start_theta: Optional[float] = None
         self.last_reverse_escape_disp_m: float = 0.0
         self.reverse_hw_blocked_until: float = 0.0
         self.avoid_commit_cmd: Optional[str] = None
@@ -404,6 +405,10 @@ class NavigationController:
         self._last_steer_theta_deg: Optional[float] = None
         self._last_steer_scan_seq: Optional[int] = None
         self._heading_rate_deg_per_step: float = 0.0
+        # 3-Phase L-Shaped (X -> Corner Turn -> Y) Navigation State
+        # ("SINGLE_LEG" for standard straight/direct waypoints; "LEG_X" -> "CORNER_TURN" -> "LEG_Y" for turn waypoints)
+        self.active_leg_phase: str = "SINGLE_LEG"
+        self._leg_plan: Optional[Dict[str, Any]] = None
 
         # Stall watchdog state (net displacement/rotation from window start)
         self.stall_window_start: Optional[float] = None
@@ -430,7 +435,13 @@ class NavigationController:
         self.comm_fault_triggered: bool = False
         self.last_diagnostics: Dict[str, Any] = {}
 
-    def reset_target(self, target_x: float, target_y: float, now: Optional[float] = None) -> None:
+    def reset_target(
+        self,
+        target_x: float,
+        target_y: float,
+        now: Optional[float] = None,
+        waypoint: Optional[Dict[str, Any]] = None,
+    ) -> None:
         """Resets navigation state machine cleanly for a newly assigned waypoint/order."""
         if now is None:
             now = time.time()
@@ -460,6 +471,7 @@ class NavigationController:
         self.lidar_reversing_active = False
         self.non_reverse_step_streak = 0
         self.reverse_escape_start_pose = None
+        self.reverse_escape_start_theta = None
         self.last_reverse_escape_disp_m = 0.0
         self.reverse_hw_blocked_until = 0.0
         self.avoid_commit_cmd = None
@@ -477,23 +489,110 @@ class NavigationController:
         self._last_steer_theta_deg = None
         self._last_steer_scan_seq = None
         self._heading_rate_deg_per_step = 0.0
-        if self._grid_planner is not None:
-            pose_rst = self.tracker.get_pose()
-            self._grid_planner.reset_for_order(
-                float(pose_rst["x"]),
-                float(pose_rst["y"]),
-                float(target_x),
-                float(target_y),
-            )
         self.virtual_obstacles = []
         self.total_trap_pause_since = None
         self.consecutive_drift_turn_steps = 0
         self.temporary_bypass_waypoint = None
         start_pose = self.tracker.get_pose()
-        self.mline_start_x = float(start_pose.get("x", 0.0))
-        self.mline_start_y = float(start_pose.get("y", 0.0))
-        self.mline_target_x = float(target_x)
-        self.mline_target_y = float(target_y)
+        sx = float(start_pose.get("x", 0.0))
+        sy = float(start_pose.get("y", 0.0))
+        sth = float(start_pose.get("theta", 0.0))
+
+        # Configure 3-phase L-shaped navigation (X straight -> Corner Turn -> Y straight):
+        # 1. Explicit turn_direction (LEFT/RIGHT): if turn_angle is None or <= 1 deg (e.g. ORD_0230
+        #    where backend sends `"turn_angle": null`), default to |target_theta| (if 15..180) else 90.0 deg!
+        # 2. Implicit L-shape fallback: if waypoint has non-zero X and Y (`|dx| > 0.25m` & `|dy| > 0.25m`)
+        #    without explicit turn_direction (and not explicitly DIRECT/NONE), auto-route X -> 90 deg -> Y
+        #    instead of cutting diagonally across aisles!
+        self.active_leg_phase = "SINGLE_LEG"
+        self._leg_plan = None
+        eff_init_tx = float(target_x)
+        eff_init_ty = float(target_y)
+        if isinstance(waypoint, dict):
+            raw_td = waypoint.get("turn_direction")
+            td_norm = str(raw_td).strip().upper() if isinstance(raw_td, str) else ""
+            if td_norm in ("L", "TURN_LEFT", "LEFT_SIDE"):
+                td_norm = "LEFT"
+            elif td_norm in ("R", "TURN_RIGHT", "RIGHT_SIDE"):
+                td_norm = "RIGHT"
+            raw_seq = waypoint.get("turn_sequence_position")
+            turn_seq = str(raw_seq).strip().upper() if isinstance(raw_seq, str) and raw_seq.strip() else "AFTER_X_BEFORE_Y"
+            raw_ta = waypoint.get("turn_angle")
+            turn_angle_deg = float(raw_ta) if isinstance(raw_ta, (int, float)) and not isinstance(raw_ta, bool) else 0.0
+            raw_tth = waypoint.get("target_theta", waypoint.get("orientation_theta", 0.0))
+            wp_theta_deg = float(raw_tth) if isinstance(raw_tth, (int, float)) and not isinstance(raw_tth, bool) else 0.0
+            if td_norm in ("LEFT", "RIGHT") and turn_angle_deg <= 1.0:
+                turn_angle_deg = abs(wp_theta_deg) if (15.0 <= abs(wp_theta_deg) <= 180.0) else 90.0
+            elif (
+                td_norm == ""
+                and turn_seq not in ("NONE", "DIRECT")
+                and abs(float(target_x) - sx) > self.reach_tolerance
+                and abs(float(target_y) - sy) > self.reach_tolerance
+            ):
+                td_norm = "LEFT" if (float(target_y) - sy) > 0.0 else "RIGHT"
+                turn_angle_deg = 90.0
+            if td_norm in ("LEFT", "RIGHT") and turn_angle_deg > 1.0:
+                raw_fwd = waypoint.get("forward_distance_m")
+                raw_lat = waypoint.get("lateral_distance_m")
+                x_dist = (
+                    float(raw_fwd)
+                    if (isinstance(raw_fwd, (int, float)) and not isinstance(raw_fwd, bool) and float(raw_fwd) >= 0.0)
+                    else abs(float(target_x) - sx)
+                )
+                y_dist = (
+                    float(raw_lat)
+                    if (isinstance(raw_lat, (int, float)) and not isinstance(raw_lat, bool) and float(raw_lat) >= 0.0)
+                    else abs(float(target_y) - sy)
+                )
+                turn_sign = -1.0 if td_norm == "RIGHT" else 1.0
+                x_heading_deg = sth
+                rad_x = math.radians(x_heading_deg)
+                u_x = (math.cos(rad_x), math.sin(rad_x))
+                y_heading_deg = _angle_diff_deg(x_heading_deg + turn_sign * turn_angle_deg, 0.0)
+                rad_y = math.radians(y_heading_deg)
+                u_y = (math.cos(rad_y), math.sin(rad_y))
+                leg1_x = sx + x_dist * u_x[0]
+                leg1_y = sy + x_dist * u_x[1]
+                self._leg_plan = {
+                    "turn_direction": td_norm,
+                    "turn_angle_deg": turn_angle_deg,
+                    "turn_sequence_position": turn_seq,
+                    "x_dist_m": x_dist,
+                    "y_dist_m": y_dist,
+                    "x_heading_deg": x_heading_deg,
+                    "y_heading_deg": y_heading_deg,
+                    "u_x": u_x,
+                    "u_y": u_y,
+                    "leg1_x": leg1_x,
+                    "leg1_y": leg1_y,
+                    "corner_start_x": leg1_x,
+                    "corner_start_y": leg1_y,
+                    "leg2_x": None,
+                    "leg2_y": None,
+                    "original_mqtt_x": float(target_x),
+                    "original_mqtt_y": float(target_y),
+                }
+                if turn_seq == "BEFORE_X" or x_dist <= self.reach_tolerance:
+                    self.active_leg_phase = "CORNER_TURN"
+                    self._leg_plan["corner_start_x"] = sx
+                    self._leg_plan["corner_start_y"] = sy
+                    self._leg_plan["leg1_x"] = sx
+                    self._leg_plan["leg1_y"] = sy
+                    if turn_seq == "BEFORE_X" and y_dist <= 1e-6 and x_dist > 1e-6:
+                        self._leg_plan["y_dist_m"] = x_dist
+                    eff_init_tx = sx + self._leg_plan["y_dist_m"] * u_y[0]
+                    eff_init_ty = sy + self._leg_plan["y_dist_m"] * u_y[1]
+                else:
+                    self.active_leg_phase = "LEG_X"
+                    eff_init_tx = leg1_x
+                    eff_init_ty = leg1_y
+
+        if self._grid_planner is not None:
+            self._grid_planner.reset_for_order(sx, sy, eff_init_tx, eff_init_ty)
+        self.mline_start_x = sx
+        self.mline_start_y = sy
+        self.mline_target_x = eff_init_tx
+        self.mline_target_y = eff_init_ty
         self.mline_initialized = True
         self.active_bypass_lane_offset_m = None
         self.bypass_clear_s_m = 0.0
@@ -505,6 +604,158 @@ class NavigationController:
         self.last_cmd_ack_valid = False
         self.consecutive_ack_timeouts = 0
         self.comm_fault_triggered = False
+
+    def is_on_final_leg(self) -> bool:
+        """True only when completing the final destination leg (never during LEG_X or CORNER_TURN)."""
+        return self.active_leg_phase in ("SINGLE_LEG", "LEG_Y")
+
+    def get_active_leg_target(self, default_x: float, default_y: float) -> Tuple[float, float]:
+        """Returns the active leg's (target_x, target_y) for 3-phase X -> Turn -> Y navigation."""
+        if self._leg_plan is None or self.active_leg_phase == "SINGLE_LEG":
+            return float(default_x), float(default_y)
+        if self.active_leg_phase in ("LEG_X", "CORNER_TURN"):
+            return float(self._leg_plan["leg1_x"]), float(self._leg_plan["leg1_y"])
+        if (
+            self.active_leg_phase == "LEG_Y"
+            and self._leg_plan.get("leg2_x") is not None
+            and self._leg_plan.get("leg2_y") is not None
+        ):
+            return float(self._leg_plan["leg2_x"]), float(self._leg_plan["leg2_y"])
+        return float(default_x), float(default_y)
+
+    def _transition_leg_x_to_corner_turn(self, cart_pose: Dict[str, float]) -> None:
+        """Transitions cleanly from completed X-axis leg into the corner turn phase."""
+        if self._leg_plan is None:
+            return
+        self.active_leg_phase = "CORNER_TURN"
+        self._leg_plan["corner_start_x"] = float(cart_pose["x"])
+        self._leg_plan["corner_start_y"] = float(cart_pose["y"])
+        self.obstacle_state = "IDLE"
+        self.active_bypass_lane_offset_m = None
+        self.temporary_bypass_waypoint = None
+        self.bypass_clear_s_m = 0.0
+        self.avoid_commit_cmd = None
+        self.avoid_commit_until = 0.0
+        self.reverse_escape_start_pose = None
+        self.reverse_escape_start_theta = None
+        self.last_reverse_escape_disp_m = 0.0
+        self.lidar_reversing_active = False
+        self.deadend_trap_side = None
+        self.deadend_trap_count = 0
+        self.banned_avoid_side = None
+        self.banned_avoid_until = 0.0
+        self.consecutive_drift_turn_steps = 0
+        self._last_steer_theta_deg = float(cart_pose["theta"])
+        self._heading_rate_deg_per_step = 0.0
+        self._reset_stall_watchdog()
+        logger.info(
+            f"[MultiLeg] LEG_X reached corner at ({cart_pose['x']:.2f}, {cart_pose['y']:.2f}, {cart_pose['theta']:.1f}°); "
+            f"starting CORNER_TURN {self._leg_plan['turn_direction']} {self._leg_plan['turn_angle_deg']:.1f}° "
+            f"-> target heading {self._leg_plan['y_heading_deg']:.1f}°"
+        )
+
+    def _transition_corner_turn_to_leg_y(
+        self,
+        cart_pose: Dict[str, float],
+        now: float,
+        *,
+        scan: Optional[List[Tuple[int, float, float]]] = None,
+        scan_sequence: Optional[int] = None,
+        scan_timestamp_monotonic: Optional[float] = None,
+    ) -> Tuple[float, float, float]:
+        """
+        Transitions from completed CORNER_TURN into LEG_Y (straight along Y-axis).
+        Measures total Y distance from the corner line (including the ~0.45m curved turn arc)
+        and anchors the Y-axis M-Line at the post-turn pose so obstacle avoidance and return-to-path
+        work identically to the X-axis leg!
+        """
+        px = float(cart_pose["x"])
+        py = float(cart_pose["y"])
+        u_y = self._leg_plan["u_y"]
+        y_dist = float(self._leg_plan["y_dist_m"])
+        turn_angle = float(self._leg_plan["turn_angle_deg"])
+        if abs(turn_angle - 90.0) < 1.0:
+            ref_x = float(self._leg_plan["leg1_x"])
+            ref_y = float(self._leg_plan["leg1_y"])
+        else:
+            ref_x = float(self._leg_plan["corner_start_x"])
+            ref_y = float(self._leg_plan["corner_start_y"])
+        y_traveled_in_turn = (px - ref_x) * u_y[0] + (py - ref_y) * u_y[1]
+        y_remaining = max(0.0, y_dist - max(0.0, y_traveled_in_turn))
+        leg2_x = px + y_remaining * u_y[0]
+        leg2_y = py + y_remaining * u_y[1]
+
+        self._leg_plan["leg2_x"] = leg2_x
+        self._leg_plan["leg2_y"] = leg2_y
+        self.active_leg_phase = "LEG_Y"
+
+        self.mline_start_x = px
+        self.mline_start_y = py
+        self.mline_target_x = leg2_x
+        self.mline_target_y = leg2_y
+        self.mline_initialized = True
+
+        self.obstacle_state = "IDLE"
+        self.active_bypass_lane_offset_m = None
+        self.temporary_bypass_waypoint = None
+        self.bypass_clear_s_m = 0.0
+        self.avoid_commit_cmd = None
+        self.avoid_commit_until = 0.0
+        self.reverse_escape_start_pose = None
+        self.reverse_escape_start_theta = None
+        self.last_reverse_escape_disp_m = 0.0
+        self.lidar_reversing_active = False
+        self.deadend_trap_side = None
+        self.deadend_trap_count = 0
+        self.deadend_trap_best_s_m = -1e9
+        self.banned_avoid_side = None
+        self.banned_avoid_until = 0.0
+        self.consecutive_drift_turn_steps = 0
+        # Preserve measured angular momentum (`_heading_rate_deg_per_step`) across the
+        # CORNER_TURN -> LEG_Y handoff so LEG_Y does not command extra same-side turns while
+        # motor inertia is still carrying the cart into ±90 deg (fixes ORD_0232/ORD_0233 -127 deg overturn!).
+        self._last_steer_theta_deg = float(cart_pose["theta"])
+        # Clear stale corner-wall virtual ultrasonic memory collected while swinging past the
+        # X-aisle front wall; live ultrasonic sensors stay 100% active on every LEG_Y cycle.
+        self.virtual_obstacles = []
+        self._leg_plan["leg_y_settle_until"] = now + 0.65
+        self._leg_plan["corner_turn_cmd"] = (
+            "TURN_RIGHT" if self._leg_plan["turn_direction"] == "RIGHT" else "TURN_LEFT"
+        )
+        self.command_in_progress = "MOVE_FORWARD"
+        self._reset_stall_watchdog()
+
+        if self._grid_planner is not None:
+            self._grid_planner.reset_for_order(px, py, leg2_x, leg2_y)
+            now_grid_t = scan_timestamp_monotonic if scan_timestamp_monotonic is not None else now
+            if scan is not None and len(scan) > 0:
+                snap_y = self._build_aligned_snapshot(
+                    scan,
+                    scan_sequence=scan_sequence,
+                    now_monotonic=scan_timestamp_monotonic,
+                )
+                self._grid_planner.update_from_lidar(
+                    snap_y,
+                    cart_pose,
+                    filter_self_return_pins=self.filter_self_return_pins,
+                )
+            self._grid_planner.plan_path(
+                px,
+                py,
+                leg2_x,
+                leg2_y,
+                now_time=now_grid_t,
+                reach_tolerance_m=self.reach_tolerance,
+            )
+            self.initial_plan_ready = True
+            self.global_replan_requested = False
+
+        logger.info(
+            f"[MultiLeg] CORNER_TURN complete at ({px:.2f}, {py:.2f}, {cart_pose['theta']:.1f}°); "
+            f"traveled_in_turn={y_traveled_in_turn:.2f}m, y_remaining={y_remaining:.2f}m -> "
+            f"starting LEG_Y target=({leg2_x:.2f}, {leg2_y:.2f})"
+        )
+        return leg2_x, leg2_y, y_remaining
 
     def _reset_stall_window_counters(self) -> None:
         self.stall_odometry_updates = 0
@@ -640,16 +891,19 @@ class NavigationController:
         """
         cx = float(cart_pose["x"])
         cy = float(cart_pose["y"])
+        cth = float(cart_pose.get("theta", 0.0))
         if self.reverse_escape_start_pose is None:
             self.reverse_escape_start_pose = (cx, cy)
+            self.reverse_escape_start_theta = cth
             self.last_reverse_escape_disp_m = 0.0
         else:
             dx = cx - self.reverse_escape_start_pose[0]
             dy = cy - self.reverse_escape_start_pose[1]
-            rad = math.radians(float(cart_pose.get("theta", 0.0)))
+            rad = math.radians(cth)
             fwd_proj = dx * math.cos(rad) + dy * math.sin(rad)
             if fwd_proj > 0.02 and self.last_reverse_escape_disp_m < 0.06:
                 self.reverse_escape_start_pose = (cx, cy)
+                self.reverse_escape_start_theta = cth
                 self.last_reverse_escape_disp_m = 0.0
             else:
                 self.last_reverse_escape_disp_m = math.hypot(dx, dy)
@@ -724,7 +978,8 @@ class NavigationController:
 
         if self.deadend_trap_count >= 2:
             max_norm = self._effective_max_reverse_m(emergency_moving_obs=False)
-            self.deadend_reverse_target_m = min(0.65, max_norm)
+            trap_target_m = 0.40 if self.enable_global_path_planner else 0.65
+            self.deadend_reverse_target_m = min(trap_target_m, max_norm)
             self.banned_avoid_side = side
             self.banned_avoid_until = now_time + 5.0
             self.active_bypass_lane_offset_m = None
@@ -734,6 +989,91 @@ class NavigationController:
             self.avoid_commit_until = 0.0
         else:
             self.deadend_reverse_target_m = 0.20
+
+    def _pick_last_resort_safe_turn(
+        self,
+        ev_left: Optional[EvaluatedCandidate],
+        ev_right: Optional[EvaluatedCandidate],
+        *,
+        psi_rel_deg: float,
+        e_lat: float,
+        s_cur: float,
+        mline_len_m: float,
+        now_monotonic: Optional[float],
+        preferred_astar_cmd: Optional[str] = None,
+    ) -> Optional[EvaluatedCandidate]:
+        """
+        Necessary-only reverse guard (ORD_0239 / ORD_0244):
+        When soft corridor heuristics filter out `best_alt` (e.g. `cur_rel >= 34 deg`
+        or `|e_lat| >= 0.35m`), check whether a physically `SAFE_CLEAR` curved turn
+        exists BEFORE ever falling back to `MOVE_BACKWARD`.
+
+        - Inward turns (reducing `|psi_rel_deg|` or steering back toward `e_lat = 0`)
+          are always preferred when physically safe and not diving into a banned side.
+        - A*-backed turns (matching Global A*'s verified obstacle-free carrot direction)
+          are allowed up to `|psi_rel_deg| < 75 deg` and `|e_lat| <= 0.85m` while
+          `s_cur < mline_len_m - 0.15m`, so the cart can cleanly round wide obstacles
+          without looping in reverse (fixes ORD_0244!).
+        - Blind reactive outward turns (not backed by Global A*) remain strictly capped
+          at `|psi_rel_deg| < 42 deg` and `|e_lat| <= 0.35m` (preserving ORD_0241 wall protection).
+        """
+        banned_active = bool(
+            self.banned_avoid_side is not None
+            and now_monotonic is not None
+            and now_monotonic < self.banned_avoid_until
+        )
+        scored: List[Tuple[int, float, EvaluatedCandidate]] = []
+        for cand in (ev_left, ev_right):
+            if cand is None or not self._is_candidate_eligible(cand):
+                continue
+            is_left = cand.path_type == CandidatePathType.CURVING_LEFT
+            cmd_c = "TURN_LEFT" if is_left else "TURN_RIGHT"
+            matches_astar = bool(
+                self.enable_global_path_planner
+                and preferred_astar_cmd is not None
+                and cmd_c == preferred_astar_cmd
+            )
+            is_inward = bool(
+                (is_left and (psi_rel_deg < -5.0 or (e_lat < -0.10 and psi_rel_deg < 15.0)))
+                or ((not is_left) and (psi_rel_deg > 5.0 or (e_lat > 0.10 and psi_rel_deg > -15.0)))
+            )
+            into_banned = bool(
+                banned_active
+                and (
+                    (self.banned_avoid_side == "LEFT" and is_left and (not is_inward or e_lat >= -0.05))
+                    or (self.banned_avoid_side == "RIGHT" and (not is_left) and (not is_inward or e_lat <= 0.05))
+                )
+            )
+            if into_banned:
+                continue
+            if not is_inward:
+                if matches_astar:
+                    if s_cur >= (mline_len_m - 0.15):
+                        continue
+                    if abs(psi_rel_deg) >= 75.0:
+                        continue
+                    if abs(e_lat) > 0.85:
+                        continue
+                else:
+                    if s_cur >= (mline_len_m - 0.35):
+                        continue
+                    max_outward_deg = (
+                        42.0
+                        if self.enable_global_path_planner
+                        else max(30.0, self.corridor_max_heading_deg - 2.0)
+                    )
+                    if abs(psi_rel_deg) >= max_outward_deg:
+                        continue
+                    if abs(e_lat) > 0.35:
+                        continue
+            priority = 2 if matches_astar else (1 if is_inward else 0)
+            vr = cand.validation_result
+            clearance = float(vr.minimum_clearance) if (vr is not None and vr.minimum_clearance is not None) else 9.99
+            scored.append((priority, clearance, cand))
+        if not scored:
+            return None
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return scored[0][2]
 
     def _channel_avoid_threshold_cm(self, ch: str) -> float:
         """
@@ -1713,6 +2053,7 @@ class NavigationController:
             now = time.time()
 
         cart_pose = self.tracker.get_pose()
+        target_x, target_y = self.get_active_leg_target(target_x, target_y)
         dist_fallback = math.hypot(target_x - cart_pose["x"], target_y - cart_pose["y"])
 
         # Pre-compute telemetry classifications for rich diagnostics on every return path
@@ -2202,18 +2543,65 @@ class NavigationController:
             )
 
         # ---------------------------------------------------------------------
-        # 8. Target Arrival Check (Reliable Localization Mode)
+        # 8. Target Arrival Check & Multi-Leg X -> Corner Turn Transition
         # ---------------------------------------------------------------------
-        if self.arrival_reached or dist_to_target <= self.reach_tolerance:
-            self.arrival_reached = True
-            self.command_in_progress = "REACHED"
-            self.obstacle_state = "IDLE"
-            self.active_bypass_lane_offset_m = None
-            self.temporary_bypass_waypoint = None
-            self._reset_stall_watchdog()
-            self.frozen_target_x = target_x
-            self.frozen_target_y = target_y
-            return _ret("REACHED", "TARGET_REACHED", dist_to_target, angle_err, is_blocked, min_dist, False, "Within reach tolerance")
+        if self.active_leg_phase == "LEG_X" and self._leg_plan is not None:
+            s_legx, e_lat_legx, _, len_legx, _, _ = self._compute_mline_frame(
+                cart_pose, target_x, target_y
+            )
+            reached_leg_x_corner = bool(
+                dist_to_target <= self.reach_tolerance
+                or (s_legx >= (len_legx - self.reach_tolerance) and abs(e_lat_legx) <= 0.35)
+                or (s_legx >= (len_legx - 0.15) and abs(e_lat_legx) <= 0.85)
+            )
+            if reached_leg_x_corner:
+                self._transition_leg_x_to_corner_turn(cart_pose)
+        elif self.active_leg_phase != "CORNER_TURN":
+            leg_y_plane_reached = False
+            leg_y_reach_reason = "Within reach tolerance"
+            if self.active_leg_phase == "LEG_Y" and self._leg_plan is not None:
+                s_legy, e_lat_legy, _, len_legy, _, _ = self._compute_mline_frame(
+                    cart_pose, target_x, target_y
+                )
+                if s_legy >= (len_legy - self.reach_tolerance) and abs(e_lat_legy) <= 0.35:
+                    leg_y_plane_reached = True
+                    leg_y_reach_reason = (
+                        f"LEG_Y destination plane reached (s={s_legy:.2f}/{len_legy:.2f}m, "
+                        f"e_lat={e_lat_legy:+.2f}m)"
+                    )
+                elif s_legy >= (len_legy - 0.08) and abs(e_lat_legy) <= 1.00:
+                    leg_y_plane_reached = True
+                    leg_y_reach_reason = (
+                        f"LEG_Y destination plane reached beside obstacle (s={s_legy:.2f}/{len_legy:.2f}m, "
+                        f"e_lat={e_lat_legy:+.2f}m)"
+                    )
+            elif self.active_leg_phase == "SINGLE_LEG" and self.enable_global_path_planner:
+                s_sl, e_lat_sl, _, len_sl, _, _ = self._compute_mline_frame(
+                    cart_pose, target_x, target_y
+                )
+                if len_sl >= 0.80:
+                    if s_sl >= (len_sl - min(0.20, self.reach_tolerance)) and abs(e_lat_sl) <= 0.35:
+                        leg_y_plane_reached = True
+                        leg_y_reach_reason = (
+                            f"SINGLE_LEG destination plane reached (s={s_sl:.2f}/{len_sl:.2f}m, "
+                            f"e_lat={e_lat_sl:+.2f}m)"
+                        )
+                    elif s_sl >= (len_sl - 0.05) and abs(e_lat_sl) <= 0.65:
+                        leg_y_plane_reached = True
+                        leg_y_reach_reason = (
+                            f"SINGLE_LEG destination plane reached beside obstacle (s={s_sl:.2f}/{len_sl:.2f}m, "
+                            f"e_lat={e_lat_sl:+.2f}m)"
+                        )
+            if self.arrival_reached or dist_to_target <= self.reach_tolerance or leg_y_plane_reached:
+                self.arrival_reached = True
+                self.command_in_progress = "REACHED"
+                self.obstacle_state = "IDLE"
+                self.active_bypass_lane_offset_m = None
+                self.temporary_bypass_waypoint = None
+                self._reset_stall_watchdog()
+                self.frozen_target_x = target_x
+                self.frozen_target_y = target_y
+                return _ret("REACHED", "TARGET_REACHED", dist_to_target, angle_err, is_blocked, min_dist, False, leg_y_reach_reason)
 
         s_cur, e_lat, psi_ref_deg, mline_len_m, u_fwd, u_lat = self._compute_mline_frame(
             cart_pose, target_x, target_y
@@ -2340,6 +2728,27 @@ class NavigationController:
                         mline_s_cur_m=s_cur,
                         mline_len_m=mline_len_m,
                     )
+                    if best_alt is None and self.enable_corridor_bypass:
+                        astar_pref_s9: Optional[str] = None
+                        if self.enable_global_path_planner and self._grid_planner is not None and self._grid_planner.active_path:
+                            c_s9 = self._grid_planner.get_pure_pursuit_target(
+                                float(cart_pose["x"]), float(cart_pose["y"]), lookahead_m=self.global_lookahead_m
+                            )
+                            if c_s9 is not None:
+                                b_s9 = math.degrees(math.atan2(c_s9[1] - float(cart_pose["y"]), c_s9[0] - float(cart_pose["x"])))
+                                e_s9 = _angle_diff_deg(b_s9, float(cart_pose["theta"]))
+                                if abs(e_s9) > 5.0:
+                                    astar_pref_s9 = "TURN_LEFT" if e_s9 > 0.0 else "TURN_RIGHT"
+                        best_alt = self._pick_last_resort_safe_turn(
+                            ev_l,
+                            ev_r,
+                            psi_rel_deg=psi_rel_deg,
+                            e_lat=e_lat,
+                            s_cur=s_cur,
+                            mline_len_m=mline_len_m,
+                            now_monotonic=scan_timestamp_monotonic,
+                            preferred_astar_cmd=astar_pref_s9,
+                        )
                     if best_alt is not None:
                         avoid_dir = (
                             "TURN_LEFT"
@@ -2551,6 +2960,285 @@ class NavigationController:
                 self.obstacle_state = "IDLE"
 
         # ---------------------------------------------------------------------
+        # 9.5 Dedicated Corner Turn Phase (Multi-Leg X -> Turn -> Y)
+        #     Executes turn_direction by turn_angle with PD lead damping & full
+        #     LiDAR + Ultrasonic swept-path safety, then hands off seamlessly to LEG_Y!
+        # ---------------------------------------------------------------------
+        if self.active_leg_phase == "CORNER_TURN" and self._leg_plan is not None:
+            cur_theta_ct = float(cart_pose["theta"])
+            if self._last_steer_theta_deg is None or self.command_in_progress in ("IDLE", "STOP", "REACHED"):
+                self._heading_rate_deg_per_step = 0.0
+                self._last_steer_theta_deg = cur_theta_ct
+                self._last_steer_scan_seq = scan_sequence
+            elif scan_sequence is None or scan_sequence != self._last_steer_scan_seq:
+                raw_dth_ct = _angle_diff_deg(cur_theta_ct, self._last_steer_theta_deg)
+                raw_dth_ct = max(-15.0, min(15.0, raw_dth_ct))
+                if abs(raw_dth_ct) < 0.4:
+                    self._heading_rate_deg_per_step = 0.0
+                else:
+                    self._heading_rate_deg_per_step = (
+                        0.65 * raw_dth_ct + 0.35 * self._heading_rate_deg_per_step
+                    )
+                self._last_steer_theta_deg = cur_theta_ct
+                self._last_steer_scan_seq = scan_sequence
+
+            # Use 1.85-step PD lead prediction to absorb real differential-motor rotational inertia
+            # (~15-18 deg coast measured in ORD_0232/ORD_0233) so cart settles cleanly on ±90 deg!
+            lead_theta_ct = cur_theta_ct + 1.85 * self._heading_rate_deg_per_step
+            y_heading_deg = float(self._leg_plan["y_heading_deg"])
+            rem_err_ct = _angle_diff_deg(y_heading_deg, cur_theta_ct)
+            pred_rem_err_ct = _angle_diff_deg(y_heading_deg, lead_theta_ct)
+
+            if abs(rem_err_ct) >= 165.0:
+                ct_cmd = "TURN_RIGHT" if self._leg_plan["turn_direction"] == "RIGHT" else "TURN_LEFT"
+            else:
+                ct_cmd = "TURN_RIGHT" if rem_err_ct < 0.0 else "TURN_LEFT"
+
+            ct_exit_tol_deg = 12.0
+            turn_complete_ct = bool(
+                abs(rem_err_ct) <= ct_exit_tol_deg
+                or (
+                    ct_cmd == "TURN_LEFT"
+                    and rem_err_ct > 0.0
+                    and self._heading_rate_deg_per_step > 1.5
+                    and pred_rem_err_ct <= ct_exit_tol_deg
+                )
+                or (
+                    ct_cmd == "TURN_RIGHT"
+                    and rem_err_ct < 0.0
+                    and self._heading_rate_deg_per_step < -1.5
+                    and pred_rem_err_ct >= -ct_exit_tol_deg
+                )
+            )
+            if turn_complete_ct:
+                leg2_x, leg2_y, _ = self._transition_corner_turn_to_leg_y(
+                    cart_pose,
+                    now,
+                    scan=scan,
+                    scan_sequence=scan_sequence,
+                    scan_timestamp_monotonic=scan_timestamp_monotonic,
+                )
+                target_x, target_y = leg2_x, leg2_y
+                self.planner.update_pose(cart_pose["x"], cart_pose["y"], cart_pose["theta"])
+                dist_to_target, angle_err = self.planner.calculate_heading_and_distance(target_x, target_y)
+                if dist_to_target <= self.reach_tolerance:
+                    self.arrival_reached = True
+                    self.command_in_progress = "REACHED"
+                    self.obstacle_state = "IDLE"
+                    self.frozen_target_x = target_x
+                    self.frozen_target_y = target_y
+                    self._reset_stall_watchdog()
+                    return _ret(
+                        "REACHED",
+                        "TARGET_REACHED",
+                        dist_to_target,
+                        angle_err,
+                        is_blocked,
+                        min_dist,
+                        False,
+                        "Corner turn completed and Y destination already within reach tolerance.",
+                    )
+                s_cur, e_lat, psi_ref_deg, mline_len_m, u_fwd, u_lat = self._compute_mline_frame(
+                    cart_pose, target_x, target_y
+                )
+                psi_rel_deg = _angle_diff_deg(float(cart_pose["theta"]), psi_ref_deg)
+                # Fall straight through to Step 10 (LEG_Y) on this cycle with zero stutter!
+            else:
+                virtual_ct_pts = self._get_local_virtual_obstacles(cart_pose, now)
+                ct_ok = True
+                ct_reason = f"Corner turn {ct_cmd} toward {y_heading_deg:.1f}° (rem={rem_err_ct:+.1f}°)."
+                ct_snapshot: Optional[LidarScanSnapshot] = None
+                ct_ev: Optional[EvaluatedCandidate] = None
+                if self.enforce_candidate_coverage:
+                    ct_snapshot = self._build_aligned_snapshot(
+                        scan,
+                        scan_sequence=scan_sequence,
+                        now_monotonic=scan_timestamp_monotonic,
+                        virtual_local_points=virtual_ct_pts,
+                    )
+                    ct_snap_eval = (
+                        ct_snapshot.without_self_return_rays()
+                        if self.filter_self_return_pins
+                        else ct_snapshot
+                    )
+                    ct_dir = "left" if ct_cmd == "TURN_LEFT" else "right"
+                    ct_ptype = (
+                        CandidatePathType.CURVING_LEFT
+                        if ct_cmd == "TURN_LEFT"
+                        else CandidatePathType.CURVING_RIGHT
+                    )
+                    ct_traj = self._turn_reverse_traj_generator.generate_curving_candidate(
+                        Pose2D(0.0, 0.0, 0.0),
+                        direction=ct_dir,
+                        turning_radius_m=self.turning_radius_m,
+                        arc_length_m=self.turn_arc_length_m,
+                    )
+                    ct_ev = self._turn_reverse_traj_generator.evaluate_candidate(
+                        ct_ptype,
+                        ct_traj,
+                        ct_snap_eval,
+                        margin=self.coverage_margin_m,
+                        turning_radius_m=self.turning_radius_m,
+                        now_monotonic=scan_timestamp_monotonic,
+                    )
+                    ct_ok = self._is_candidate_eligible(ct_ev)
+                    # If the full turn arc only grazed/occluded an obstacle at its tail end
+                    # (zero missing-ray angular gap!), verify a shorter 0.16m (~20 deg, ~3x one step)
+                    # arc before unnecessarily reversing in CORNER_TURN (fixes ORD_0246 i=052..093)!
+                    if (not ct_ok) and self.turn_arc_length_m > 0.17:
+                        ct_cr_chk = ct_ev.coverage_result
+                        ct_tail_obs = bool(
+                            ct_ev.evaluation == CandidateSafetyEvaluation.COLLISION
+                            or (
+                                ct_cr_chk is not None
+                                and ct_cr_chk.occluded_count > 0
+                                and ct_cr_chk.angular_gap_count == 0
+                                and ct_cr_chk.missing_observation_count == 0
+                            )
+                        )
+                        if ct_tail_obs:
+                            ct_short_traj = self._turn_reverse_traj_generator.generate_curving_candidate(
+                                Pose2D(0.0, 0.0, 0.0),
+                                direction=ct_dir,
+                                turning_radius_m=self.turning_radius_m,
+                                arc_length_m=0.16,
+                            )
+                            ct_short_ev = self._turn_reverse_traj_generator.evaluate_candidate(
+                                ct_ptype,
+                                ct_short_traj,
+                                ct_snap_eval,
+                                margin=self.coverage_margin_m,
+                                turning_radius_m=self.turning_radius_m,
+                                now_monotonic=scan_timestamp_monotonic,
+                            )
+                            if self._is_candidate_eligible(ct_short_ev):
+                                ct_ev = ct_short_ev
+                                ct_ok = True
+                    cov_info = self._cov_info_from_evaluated(ct_ev, "FULL_SWEPT_PATH")
+                elif not comp_info["is_complete"]:
+                    ct_ok = False
+                    ct_reason = f"Corner turn {ct_cmd} waiting for complete 360-deg scan."
+
+                if ct_ok:
+                    self.command_in_progress = ct_cmd
+                    stalled, stall_msg = self._update_stall_watchdog(
+                        ct_cmd, now, cart_pose, is_new_scan=not self.tracker.last_update_was_duplicate
+                    )
+                    if stalled:
+                        abort_act = self.mission_abort_action or "STALL_FAULT"
+                        return _ret(
+                            "STOP", abort_act, dist_to_target, rem_err_ct, False, min_dist, False, stall_msg, abort_act
+                        )
+                    return _ret(ct_cmd, "CORNER_TURNING", dist_to_target, rem_err_ct, False, min_dist, False, ct_reason, stall_msg)
+
+                # Inside of corner turn is blocked by wall/shelf (never bypass a genuinely blind
+                # missing-ray angular gap!): nudge slightly forward (<=0.55m past corner) if clear,
+                # or execute short validated reverse (<=0.50m) to open room for the 90-deg turn!
+                ct_cr = ct_ev.coverage_result if ct_ev is not None else None
+                ct_blocked_by_obs = bool(
+                    ct_ev is not None
+                    and (
+                        ct_ev.evaluation == CandidateSafetyEvaluation.COLLISION
+                        or (
+                            ct_cr is not None
+                            and ct_cr.occluded_count > 0
+                            and ct_cr.angular_gap_count == 0
+                            and ct_cr.missing_observation_count == 0
+                        )
+                    )
+                )
+                if ct_snapshot is not None and ct_blocked_by_obs:
+                    u_x_ct = self._leg_plan["u_x"]
+                    past_corner_m = (
+                        (float(cart_pose["x"]) - float(self._leg_plan["corner_start_x"])) * u_x_ct[0]
+                        + (float(cart_pose["y"]) - float(self._leg_plan["corner_start_y"])) * u_x_ct[1]
+                    )
+                    if past_corner_m < 0.55:
+                        ct_fwd_ev: Optional[EvaluatedCandidate] = None
+                        for ct_fwd_dist in (0.35, 0.22):
+                            ct_fwd_traj = self._traj_generator.generate_straight_candidate(
+                                Pose2D(0.0, 0.0, 0.0), distance_m=ct_fwd_dist
+                            )
+                            cand_ct_fwd = self._traj_generator.evaluate_candidate(
+                                CandidatePathType.STRAIGHT_FORWARD,
+                                ct_fwd_traj,
+                                ct_snapshot,
+                                margin=self.coverage_margin_m,
+                                now_monotonic=scan_timestamp_monotonic,
+                            )
+                            if self._is_candidate_eligible(cand_ct_fwd):
+                                ct_fwd_ev = cand_ct_fwd
+                                break
+                        if ct_fwd_ev is not None:
+                            cov_info = self._cov_info_from_evaluated(ct_fwd_ev, "FULL_SWEPT_PATH")
+                            self.command_in_progress = "MOVE_FORWARD"
+                            stalled, stall_msg = self._update_stall_watchdog(
+                                "MOVE_FORWARD", now, cart_pose, is_new_scan=not self.tracker.last_update_was_duplicate
+                            )
+                            if stalled:
+                                abort_act = self.mission_abort_action or "STALL_FAULT"
+                                return _ret(
+                                    "STOP", abort_act, dist_to_target, rem_err_ct, True, min_dist, False, stall_msg, abort_act
+                                )
+                            return _ret(
+                                "MOVE_FORWARD",
+                                "CORNER_CLEARING",
+                                dist_to_target,
+                                rem_err_ct,
+                                True,
+                                min_dist,
+                                False,
+                                f"Corner turn {ct_cmd} clipped inside corner; advancing 0.35m to clear turn.",
+                                stall_msg,
+                            )
+                    if self.enable_reverse_navigation and not self._is_reverse_hw_blocked(now):
+                        rev_disp_ct = self._begin_or_update_reverse_escape(cart_pose)
+                        if rev_disp_ct < 0.50:
+                            rev_ev_ct = self._evaluate_reverse_candidate(
+                                ct_snapshot, now_monotonic=scan_timestamp_monotonic
+                            )
+                            if self._is_candidate_eligible(rev_ev_ct):
+                                cov_info = self._cov_info_from_evaluated(rev_ev_ct, "FULL_REAR_SWEPT_PATH")
+                                self.command_in_progress = "MOVE_BACKWARD"
+                                stalled, stall_msg = self._update_stall_watchdog(
+                                    "MOVE_BACKWARD", now, cart_pose, is_new_scan=not self.tracker.last_update_was_duplicate
+                                )
+                                if stalled:
+                                    abort_act = self.mission_abort_action or "STALL_FAULT"
+                                    return _ret(
+                                        "STOP", abort_act, dist_to_target, rem_err_ct, True, min_dist, False, stall_msg, abort_act
+                                    )
+                                return _ret(
+                                    "MOVE_BACKWARD",
+                                    "REVERSING_VALIDATED",
+                                    dist_to_target,
+                                    rem_err_ct,
+                                    True,
+                                    min_dist,
+                                    False,
+                                    f"Backing slightly ({rev_disp_ct:.2f}m/0.50m) to open room for corner {ct_cmd}.",
+                                    stall_msg,
+                                )
+
+                self.command_in_progress = "STOP"
+                self._reset_stall_watchdog()
+                ct_block_act = (
+                    "UNKNOWN_SPACE_COVERAGE"
+                    if (ct_ev is not None and ct_ev.evaluation == CandidateSafetyEvaluation.UNKNOWN_SPACE)
+                    else ("PAUSED_AWAITING_CLEARANCE" if self.auto_resume_on_total_trap else "OBSTACLE_BLOCKED")
+                )
+                return _ret(
+                    "STOP",
+                    ct_block_act,
+                    dist_to_target,
+                    rem_err_ct,
+                    True,
+                    min_dist,
+                    False,
+                    ct_ev.reason if ct_ev is not None else ct_reason,
+                )
+
+        # ---------------------------------------------------------------------
         # 10. Temporary Bypass Lifecycle & Heading-Aligned Steering
         #     (Original MQTT destination `(target_x, target_y)` stays IMMUTABLE)
         # ---------------------------------------------------------------------
@@ -2587,11 +3275,17 @@ class NavigationController:
                 else snapshot_step
             )
             # Clamp straight lookahead near the destination so a shelf/wall right behind the
-            # target (e.g. x=3.35-3.60m when target is x=3.20m) never triggers a false late detour,
-            # while maintaining >= 0.20m minimum safety lookahead on approach.
-            eff_straight_dist = min(
+            # target never triggers a false late detour, while quantizing to 0.05m steps so
+            # CandidateCoverageValidator's static geometry cache achieves ~100% hit rate
+            # near the goal (eliminating 150-350ms dt spikes that caused skipped LiDAR scans!).
+            raw_straight_dist = min(
                 self.straight_distance_m,
                 max(0.16, dist_to_target - self.reach_tolerance + 0.02),
+            )
+            eff_straight_dist = (
+                self.straight_distance_m
+                if raw_straight_dist >= (self.straight_distance_m - 0.025)
+                else max(0.16, round(raw_straight_dist * 20.0) / 20.0)
             )
             straight_traj = self._traj_generator.generate_straight_candidate(
                 Pose2D(0.0, 0.0, 0.0),
@@ -2606,31 +3300,83 @@ class NavigationController:
             )
 
         # Hysteresis for validated LiDAR reverse escape (prevents 1-tick 2-6cm forward/reverse chatter):
-        # back up ONLY the minimum clearance needed (`0.20m` normal, `0.45m` repeated dead-end trap)
-        # and exit reverse EARLY once `>= 0.18m` if a clean forward/turning path has already opened!
+        # - On 1st reverse (`deadend_trap_count <= 1`): back up `0.20m` (exiting early at `>= 0.18m`
+        #   if straight-ahead OR a safe non-wall-diving turn opens).
+        # - On repeated reverse in the same spot (`deadend_trap_count >= 2`, ORD_0241 fix):
+        #   back up a clean `0.40m` so the `R = 0.55m` differential cart has full swing room to
+        #   complete its inward turn in ONE shot instead of sawtooth-reversing 9 times! Still exits
+        #   early once `>= 0.22m` if straight-ahead itself is genuinely open!
         if self.enable_corridor_bypass and self.lidar_reversing_active:
             rev_disp_hyst = self._begin_or_update_reverse_escape(cart_pose)
             max_rev_hyst = self._effective_max_reverse_m(emergency_moving_obs=False)
             min_hyst_m = min(max(0.20, self.deadend_reverse_target_m), max_rev_hyst)
             early_escape_opened = False
+            # Anti-castor-whip guard (fixes ORD_0255 i=021..028 & ORD_0256 i=184..253):
+            # On real hardware, long reverse runs whip the front swivel castor and spin the cart
+            # +35..+51 deg away from the leg direction (pointing backward!). Abort reverse as soon
+            # as heading worsens >= 20 deg from its reverse-start angle (after >= 0.08m backup).
             if (
-                snapshot_step is not None
-                and rev_disp_hyst >= 0.18
-                and self.deadend_reverse_target_m <= 0.25
+                self.enable_global_path_planner
+                and self.reverse_escape_start_theta is not None
+                and rev_disp_hyst >= 0.08
             ):
-                alt_early, _ = self._evaluate_turn_alternatives(
-                    snapshot_step,
-                    now_monotonic=scan_timestamp_monotonic,
-                    orig_bearing_deg=orig_bearing_deg,
-                    cart_theta_deg=float(cart_pose["theta"]),
-                    preferred_turn_cmd=us_preferred_turn,
-                    mline_heading_deg=psi_ref_deg,
-                    mline_e_lat_m=e_lat,
-                    mline_s_cur_m=s_cur,
-                    mline_len_m=mline_len_m,
-                )
-                if alt_early is not None:
+                rev_psi_start = _angle_diff_deg(self.reverse_escape_start_theta, psi_ref_deg)
+                castor_whip_deg = abs(psi_rel_deg) - abs(rev_psi_start)
+                if castor_whip_deg >= 20.0 or (abs(psi_rel_deg) >= 68.0 and castor_whip_deg >= 10.0):
                     early_escape_opened = True
+            allow_early_check = bool(
+                (not early_escape_opened)
+                and snapshot_step is not None
+                and (
+                    (
+                        self.enable_global_path_planner
+                        and rev_disp_hyst >= (0.22 if self.deadend_trap_count >= 2 else 0.14)
+                    )
+                    or (
+                        (not self.enable_global_path_planner)
+                        and rev_disp_hyst >= 0.18
+                        and self.deadend_reverse_target_m <= 0.25
+                    )
+                )
+            )
+            if allow_early_check and snapshot_step is not None:
+                if (
+                    straight_eval is not None
+                    and self._is_candidate_eligible(straight_eval)
+                    and abs(psi_rel_deg) <= 65.0
+                    and s_cur < (mline_len_m - 0.12)
+                ):
+                    early_escape_opened = True
+                elif self.deadend_trap_count < 2:
+                    alt_early, (ev_l_early, ev_r_early) = self._evaluate_turn_alternatives(
+                        snapshot_step,
+                        now_monotonic=scan_timestamp_monotonic,
+                        orig_bearing_deg=orig_bearing_deg,
+                        cart_theta_deg=float(cart_pose["theta"]),
+                        preferred_turn_cmd=us_preferred_turn,
+                        mline_heading_deg=psi_ref_deg,
+                        mline_e_lat_m=e_lat,
+                        mline_s_cur_m=s_cur,
+                        mline_len_m=mline_len_m,
+                    )
+                    chosen_early = alt_early or self._pick_last_resort_safe_turn(
+                        ev_l_early,
+                        ev_r_early,
+                        psi_rel_deg=psi_rel_deg,
+                        e_lat=e_lat,
+                        s_cur=s_cur,
+                        mline_len_m=mline_len_m,
+                        now_monotonic=scan_timestamp_monotonic,
+                    )
+                    if chosen_early is not None:
+                        # Never exit reverse early straight into an outward wall-dive turn
+                        # (fixes ORD_0241 i=064 `e_lat=+1.10m -> TURN_LEFT` into the +Y wall!)
+                        outward_wall_dive = bool(
+                            (chosen_early.path_type == CandidatePathType.CURVING_LEFT and e_lat >= 0.35)
+                            or (chosen_early.path_type == CandidatePathType.CURVING_RIGHT and e_lat <= -0.35)
+                        )
+                        if not outward_wall_dive:
+                            early_escape_opened = True
             if (
                 (not early_escape_opened)
                 and snapshot_step is not None
@@ -2707,7 +3453,9 @@ class NavigationController:
                 # Pure-Pursuit lookahead from 0.44m -> 0.82m so the cart counter-turns smoothly
                 # back to `theta = 0 deg` BEFORE crossing `y = 0` (ZERO overturn!).
                 returning_landing_flare = bool(
-                    0.04 < abs(e_lat) < 0.16
+                    straight_is_clear_now
+                    and 0.04 < abs(e_lat) < 0.16
+                    and abs(psi_rel_deg) <= 25.0
                     and (mline_len_m - s_cur) > 0.35
                     and (
                         (e_lat > 0.0 and psi_rel_deg < -4.0)
@@ -3010,6 +3758,20 @@ class NavigationController:
                 planned_cmd = "TURN_RIGHT"
                 planned_action = "OBSTACLE_AVOIDING"
 
+        # Post-Corner-Turn Settle Guard (fixes ORD_0232 / ORD_0233 -117..-127 deg overturn!):
+        # For 0.65s right after exiting CORNER_TURN into LEG_Y, if straight ahead along Y is clear,
+        # forbid piling on extra same-direction turns while motor inertia finishes settling onto ±90 deg.
+        if (
+            self.active_leg_phase == "LEG_Y"
+            and self._leg_plan is not None
+            and now < float(self._leg_plan.get("leg_y_settle_until", 0.0))
+            and straight_is_clear_now
+            and planned_cmd == self._leg_plan.get("corner_turn_cmd")
+            and abs(psi_rel_deg) <= 28.0
+        ):
+            planned_cmd = "MOVE_FORWARD"
+            planned_action = "DRIVING_FORWARD"
+
         # Anti-Overturn Opposite-Turn Recovery:
         # 1. While still stepping out around an obstacle (`|e_lat| < 0.36m`), NEVER force an
         #    opposite turn straight back INTO the obstacle (fixes ORD_0199/0200/0201 chair clips!):
@@ -3049,13 +3811,68 @@ class NavigationController:
                 planned_cmd = "MOVE_FORWARD"
                 planned_action = "OBSTACLE_AVOIDING"
 
+        # Global A* Heading Cap (fixes ORD_0236 -152 deg outward overturn AND ORD_0243 i=295..304
+        # where an uncapped inward return turn spun to +15.2 deg [+105 deg past -90 deg] and drove
+        # backward toward the X=3m corner!):
+        # - Outward turns capped at ±35 deg; inward return turns capped at ±45 deg.
+        # - ONLY switches to MOVE_FORWARD when straight-ahead (0.72m or 0.35m) is verified clear!
+        if (
+            self.enable_corridor_bypass
+            and following_global_path
+            and s_cur < (mline_len_m - 0.35)
+        ):
+            outward_cap_hit = bool(
+                (
+                    planned_cmd == "TURN_LEFT"
+                    and e_lat >= -0.05
+                    and (psi_rel_deg >= 35.0 or pred_psi_rel_deg >= 38.0)
+                )
+                or (
+                    planned_cmd == "TURN_RIGHT"
+                    and e_lat <= 0.05
+                    and (psi_rel_deg <= -35.0 or pred_psi_rel_deg <= -38.0)
+                )
+            )
+            inward_overturn_hit = bool(
+                (
+                    planned_cmd == "TURN_LEFT"
+                    and e_lat < -0.05
+                    and (psi_rel_deg >= 45.0 or pred_psi_rel_deg >= 48.0)
+                )
+                or (
+                    planned_cmd == "TURN_RIGHT"
+                    and e_lat > 0.05
+                    and (psi_rel_deg <= -45.0 or pred_psi_rel_deg <= -48.0)
+                )
+            )
+            if outward_cap_hit or inward_overturn_hit:
+                cap_fwd_clear = bool(straight_is_clear_now)
+                if (not cap_fwd_clear) and snapshot_step is not None:
+                    cap_short_traj = self._traj_generator.generate_straight_candidate(
+                        Pose2D(0.0, 0.0, 0.0),
+                        distance_m=min(self.straight_distance_m, 0.35),
+                    )
+                    cap_short_ev = self._traj_generator.evaluate_candidate(
+                        CandidatePathType.STRAIGHT_FORWARD,
+                        cap_short_traj,
+                        snapshot_step,
+                        margin=self.coverage_margin_m,
+                        now_monotonic=scan_timestamp_monotonic,
+                    )
+                    cap_fwd_clear = self._is_candidate_eligible(cap_short_ev)
+                if cap_fwd_clear:
+                    planned_cmd = "MOVE_FORWARD"
+                    planned_action = "OBSTACLE_AVOIDING"
+                elif inward_overturn_hit and abs(psi_rel_deg) >= 55.0:
+                    # Never spin past ±55..90 deg toward backward when straight is blocked (ORD_0256 i=198..203)
+                    planned_cmd = "TURN_RIGHT" if psi_rel_deg > 0.0 else "TURN_LEFT"
+                    planned_action = "ALIGNING_HEADING"
+
         # Hard inward heading recovery: if the cart is ever twisted backward (>85 deg
         # relative to BOTH the M-Line AND the target bearing while still before the goal plane)
-        # or steeply outward (>corridor_max_heading_deg + 5 deg away from M-Line), prioritize
-        # turning inward toward the M-Line and NEVER drive MOVE_FORWARD away from the goal!
-        # (Never fire when `s_cur > mline_len_m - 0.10` or `abs(angle_err) <= 85 deg`, because
-        # turning back toward `(target_x, target_y)` from beside/past the goal legitimately
-        # requires headings of +/-90..180 deg — fixes ORD_0182 i=212 oscillation!)
+        # or steeply outward in non-Global corridor mode, prioritize turning inward toward the M-Line!
+        # (CRITICAL — ORD_0238 fix: in Global A* mode, NEVER fire this below 85 deg because
+        # `is_twisted_outward_or_backward` disables MOVE_FORWARD substitution and triggers reverse loops!)
         is_twisted_outward_or_backward = bool(
             self.enable_corridor_bypass
             and (
@@ -3166,19 +3983,49 @@ class NavigationController:
                 # outward turn would drive toward the side wall, and a long 0.72m straight
                 # lookahead can clip a distant wall even when 0.35m straight ahead is open.
                 # If a verified short straight segment (0.35m) is collision-free, ray-covered,
-                # advances toward the destination, and stays before the finish plane, glide
-                # straight past the obstacle instead of dropping into MOVE_BACKWARD!
+                # advances toward the destination (or makes forward along-track progress on
+                # LEG_X / LEG_Y well before the finish plane), glide straight past the obstacle
+                # instead of dropping into MOVE_BACKWARD!
                 short_fwd_ev: Optional[EvaluatedCandidate] = None
+                fwd_progress_s11 = bool(
+                    _fwd_next_dist <= (dist_to_target - 0.02)
+                    or (
+                        self.active_leg_phase == "LEG_X"
+                        and s_cur < (mline_len_m - 0.15)
+                        and math.cos(math.radians(psi_rel_deg)) >= 0.45
+                    )
+                    or (
+                        self.active_leg_phase == "LEG_Y"
+                        and s_cur < (mline_len_m - 0.35)
+                        and math.cos(math.radians(psi_rel_deg)) >= 0.35
+                    )
+                )
                 in_lateral_bypass_s11 = bool(
                     self.active_bypass_lane_offset_m is not None
                     or (
                         following_global_path
-                        and abs(e_lat) >= 0.18
+                        and abs(e_lat) >= 0.12
                         and s_cur < (mline_len_m - 0.25)
-                        and _fwd_next_dist <= (dist_to_target - 0.02)
+                        and fwd_progress_s11
                         and abs(e_lat + 0.25 * math.sin(math.radians(psi_rel_deg))) <= 1.15
                     )
                 )
+                if best_alt is None and self.enable_corridor_bypass:
+                    astar_pref_s11 = (
+                        ("TURN_LEFT" if steer_angle_err > 5.0 else "TURN_RIGHT")
+                        if (following_global_path and abs(steer_angle_err) > 5.0)
+                        else None
+                    )
+                    best_alt = self._pick_last_resort_safe_turn(
+                        ev_l,
+                        ev_r,
+                        psi_rel_deg=psi_rel_deg,
+                        e_lat=e_lat,
+                        s_cur=s_cur,
+                        mline_len_m=mline_len_m,
+                        now_monotonic=scan_timestamp_monotonic,
+                        preferred_astar_cmd=astar_pref_s11,
+                    )
                 if self.enable_corridor_bypass and in_lateral_bypass_s11:
                     best_is_outward = bool(
                         best_alt is not None
@@ -3206,6 +4053,64 @@ class NavigationController:
                         )
                         if self._is_candidate_eligible(cand):
                             short_fwd_ev = cand
+                if short_fwd_ev is None and best_alt is None and self.enable_corridor_bypass and self.enable_global_path_planner:
+                    # Necessary-only reverse guard (ORD_0246 / ORD_0247 / ORD_0255 / ORD_0256):
+                    # CURVE AROUND OBSTACLES FIRST! Check verified 0.16m (~20 deg, ~3x single step)
+                    # curved turns BEFORE ever advancing nose-first into an obstacle with 0.28m straight!
+                    if self.turn_arc_length_m > 0.17:
+                        snap_sh = (
+                            snapshot_step.without_self_return_rays()
+                            if self.filter_self_return_pins
+                            else snapshot_step
+                        )
+                        tr_ls = self._turn_reverse_traj_generator.generate_curving_candidate(
+                            Pose2D(0.0, 0.0, 0.0), direction="left", turning_radius_m=self.turning_radius_m, arc_length_m=0.16
+                        )
+                        tr_rs = self._turn_reverse_traj_generator.generate_curving_candidate(
+                            Pose2D(0.0, 0.0, 0.0), direction="right", turning_radius_m=self.turning_radius_m, arc_length_m=0.16
+                        )
+                        ev_ls = self._turn_reverse_traj_generator.evaluate_candidate(
+                            CandidatePathType.CURVING_LEFT, tr_ls, snap_sh, margin=self.coverage_margin_m,
+                            turning_radius_m=self.turning_radius_m, now_monotonic=scan_timestamp_monotonic
+                        )
+                        ev_rs = self._turn_reverse_traj_generator.evaluate_candidate(
+                            CandidatePathType.CURVING_RIGHT, tr_rs, snap_sh, margin=self.coverage_margin_m,
+                            turning_radius_m=self.turning_radius_m, now_monotonic=scan_timestamp_monotonic
+                        )
+                        astar_pref_sh = (
+                            ("TURN_LEFT" if steer_angle_err > 5.0 else "TURN_RIGHT")
+                            if (following_global_path and abs(steer_angle_err) > 5.0)
+                            else None
+                        )
+                        best_alt = self._pick_last_resort_safe_turn(
+                            ev_ls,
+                            ev_rs,
+                            psi_rel_deg=psi_rel_deg,
+                            e_lat=e_lat,
+                            s_cur=s_cur,
+                            mline_len_m=mline_len_m,
+                            now_monotonic=scan_timestamp_monotonic,
+                            preferred_astar_cmd=astar_pref_sh,
+                        )
+                    if (
+                        best_alt is None
+                        and s_cur < (mline_len_m - 0.15)
+                        and fwd_progress_s11
+                        and abs(e_lat + 0.25 * math.sin(math.radians(psi_rel_deg))) <= 1.15
+                    ):
+                        sh28_traj = self._traj_generator.generate_straight_candidate(
+                            Pose2D(0.0, 0.0, 0.0),
+                            distance_m=min(self.straight_distance_m, 0.28),
+                        )
+                        sh28_ev = self._traj_generator.evaluate_candidate(
+                            CandidatePathType.STRAIGHT_FORWARD,
+                            sh28_traj,
+                            snapshot_step,
+                            margin=self.coverage_margin_m,
+                            now_monotonic=scan_timestamp_monotonic,
+                        )
+                        if self._is_candidate_eligible(sh28_ev):
+                            short_fwd_ev = sh28_ev
                 if short_fwd_ev is not None:
                     self.obstacle_block_start_time = None
                     self.total_trap_pause_since = None
@@ -3260,6 +4165,37 @@ class NavigationController:
                         f"preserving destination ({target_x:.2f}, {target_y:.2f})."
                     )
                 else:
+                    # Final-leg obstacle-adjacent finish arrival (fixes ORD_0242 LEG_Y & ORD_0253/0254/0255 SINGLE_LEG):
+                    # If the cart is already within 0.25m of the destination plane while shifted
+                    # laterally around an obstacle blocking the exact target point, mark TARGET_REACHED
+                    # cleanly instead of looping in reverse or freezing at PAUSED_AWAITING_CLEARANCE!
+                    final_leg_lat_tol = 1.00 if self.active_leg_phase == "LEG_Y" else 0.85
+                    if (
+                        (
+                            self.active_leg_phase == "LEG_Y"
+                            or (self.active_leg_phase == "SINGLE_LEG" and self.enable_global_path_planner and mline_len_m >= 0.80)
+                        )
+                        and s_cur >= (mline_len_m - 0.25)
+                        and abs(e_lat) <= final_leg_lat_tol
+                    ):
+                        self.arrival_reached = True
+                        self.command_in_progress = "REACHED"
+                        self.obstacle_state = "IDLE"
+                        self.active_bypass_lane_offset_m = None
+                        self.temporary_bypass_waypoint = None
+                        self._reset_stall_watchdog()
+                        self.frozen_target_x = target_x
+                        self.frozen_target_y = target_y
+                        return _ret(
+                            "REACHED",
+                            "TARGET_REACHED",
+                            dist_to_target,
+                            angle_err,
+                            True,
+                            min_dist,
+                            False,
+                            f"{self.active_leg_phase} destination reached beside obstacle (s={s_cur:.2f}/{mline_len_m:.2f}m, e_lat={e_lat:+.2f}m).",
+                        )
                     # Neither left nor right curve is safe & covered:
                     # Attempt validated short reverse if enabled (or if ultrasonic virtual obstacles block turns)
                     allow_rev = bool(
@@ -3495,10 +4431,12 @@ class NavigationController:
                             )
                             or (
                                 following_global_path
-                                and s_cur < (mline_len_m - 0.25)
+                                and s_cur < (mline_len_m - 0.15)
                                 and (
-                                    (planned_cmd == "TURN_RIGHT" and e_lat >= 0.18 and psi_rel_deg > 4.0)
-                                    or (planned_cmd == "TURN_LEFT" and e_lat <= -0.18 and psi_rel_deg < -4.0)
+                                    (planned_cmd == "TURN_RIGHT" and e_lat >= 0.12 and psi_rel_deg > 4.0)
+                                    or (planned_cmd == "TURN_LEFT" and e_lat <= -0.12 and psi_rel_deg < -4.0)
+                                    or (planned_cmd == "TURN_LEFT" and e_lat >= 0.12 and psi_rel_deg < -10.0)
+                                    or (planned_cmd == "TURN_RIGHT" and e_lat <= -0.12 and psi_rel_deg > 10.0)
                                 )
                             )
                         )
@@ -3560,10 +4498,26 @@ class NavigationController:
                     )
                     # Universal hard anti-overshoot invariants for blocked-turn forward substitution
                     # (active ALWAYS, including Global A* mode — fixes ORD_0178 & ORD_0182 runaway!):
-                    # 1. Forward step MUST meaningfully reduce Euclidean distance to `(target_x, target_y)`.
+                    # 1. Forward step MUST meaningfully reduce Euclidean distance to `(target_x, target_y)`,
+                    #    OR on intermediate `LEG_X` (approaching the corner line while laterally shifted
+                    #    around an obstacle near the corner, e.g. ORD_0237 i=98/132), make positive
+                    #    along-track progress toward `mline_len_m` without crossing the corner plane.
                     # 2. NEVER substitute MOVE_FORWARD across/past the target distance plane (`s_cur >= mline_len - 0.12`).
-                    # 3. NEVER drive further outward once already >= 0.45m off the M-Line.
-                    sub_advances_to_target = bool(_fwd_next_dist <= (dist_to_target - 0.02))
+                    # 3. NEVER drive further outward once already >= 0.95m/1.15m off the M-Line.
+                    sub_advances_to_target = bool(
+                        _fwd_next_dist <= (dist_to_target - 0.02)
+                        or (
+                            self.active_leg_phase == "LEG_X"
+                            and s_cur < (mline_len_m - 0.12)
+                            and math.cos(math.radians(psi_rel_deg)) >= 0.45
+                        )
+                        or (
+                            self.active_leg_phase == "LEG_Y"
+                            and s_cur < (mline_len_m - 0.35)
+                            and math.cos(math.radians(psi_rel_deg)) >= 0.35
+                            and abs(e_lat + 0.25 * math.sin(math.radians(psi_rel_deg))) <= 1.10
+                        )
+                    )
                     sub_overshoots_finish_plane = bool(
                         s_cur >= (mline_len_m - 0.12)
                         and math.cos(math.radians(psi_rel_deg)) > 0.05
@@ -3630,12 +4584,35 @@ class NavigationController:
                             mline_s_cur_m=s_cur,
                             mline_len_m=mline_len_m,
                         )
-                        # Necessary-Only Reverse Guard (fixes ORD_0186 / ORD_0188 / ORD_0203 / ORD_0205!):
-                        # If corridor heuristics rejected `best_alt`, check whether straight-ahead is
-                        # genuinely open (`>= 0.35-0.45m` clear), moves closer to target, stays before the
-                        # finish plane, and stays within `±1.15m` lateral room (wide enough to pass a
-                        # 55-60cm chair + 43cm cart without falsely triggering reverse!). NEVER reverse
-                        # when open forward space can safely carry the cart past the obstacle!
+                        # Necessary-Only Reverse Guard (fixes ORD_0186 / ORD_0188 / ORD_0203 / ORD_0205 / ORD_0242!):
+                        # If both turns are unavailable and the long 0.72m straight sweep clipped a
+                        # further obstacle, verify whether a 0.35m straight segment is 100% SAFE_CLEAR
+                        # and advances toward target BEFORE ever dropping into MOVE_BACKWARD!
+                        if (
+                            best_alt is None
+                            and active_sub_eval is None
+                            and self.enable_corridor_bypass
+                            and self.enable_global_path_planner
+                            and self.command_in_progress != "MOVE_BACKWARD"
+                            and sub_advances_to_target
+                            and (not sub_overshoots_finish_plane)
+                            and (not is_twisted_outward_or_backward)
+                            and snapshot_step is not None
+                        ):
+                            st_nr_traj = self._traj_generator.generate_straight_candidate(
+                                Pose2D(0.0, 0.0, 0.0),
+                                distance_m=min(self.straight_distance_m, 0.35),
+                            )
+                            st_nr_ev = self._traj_generator.evaluate_candidate(
+                                CandidatePathType.STRAIGHT_FORWARD,
+                                st_nr_traj,
+                                snapshot_step,
+                                margin=self.coverage_margin_m,
+                                now_monotonic=scan_timestamp_monotonic,
+                            )
+                            if self._is_candidate_eligible(st_nr_ev):
+                                active_sub_eval = st_nr_ev
+                                sub_straight_clear_45cm = True
                         safe_forward_instead_of_reverse = bool(
                             best_alt is None
                             and active_sub_eval is not None
@@ -3646,6 +4623,59 @@ class NavigationController:
                             and (not is_twisted_outward_or_backward)
                             and abs(e_lat + 0.25 * math.sin(math.radians(psi_rel_deg))) <= 1.15
                         )
+                        if best_alt is None and (not safe_forward_instead_of_reverse) and self.enable_corridor_bypass:
+                            astar_pref_s11t = (
+                                ("TURN_LEFT" if steer_angle_err > 5.0 else "TURN_RIGHT")
+                                if (following_global_path and abs(steer_angle_err) > 5.0)
+                                else None
+                            )
+                            best_alt = self._pick_last_resort_safe_turn(
+                                ev_l_t,
+                                ev_r_t,
+                                psi_rel_deg=psi_rel_deg,
+                                e_lat=e_lat,
+                                s_cur=s_cur,
+                                mline_len_m=mline_len_m,
+                                now_monotonic=scan_timestamp_monotonic,
+                                preferred_astar_cmd=astar_pref_s11t,
+                            )
+                        has_open_nonbackward_full_turn = False
+                        for _cand_nb in (ev_l_t, ev_r_t):
+                            if not self._is_candidate_eligible(_cand_nb):
+                                continue
+                            _nb_dth = math.degrees(_cand_nb.trajectory[-1].theta) if _cand_nb.trajectory else 0.0
+                            _nb_end_rel = _angle_diff_deg(float(cart_pose["theta"]) + _nb_dth, psi_ref_deg)
+                            if abs(_nb_end_rel) < 105.0:
+                                has_open_nonbackward_full_turn = True
+                                break
+                        if (
+                            best_alt is None
+                            and (not safe_forward_instead_of_reverse)
+                            and (not has_open_nonbackward_full_turn)
+                            and self.enable_corridor_bypass
+                            and self.enable_global_path_planner
+                            and self.turn_arc_length_m > 0.17
+                        ):
+                            # Tight-gap short-arc turn verification (fixes ORD_0247 i=050..173 120-cycle
+                            # freeze on 52 tail-end occluded samples!): if the full arc tail grazed an
+                            # obstacle 60cm away, check whether a verified 0.16m (~20 deg, ~3x 1 step)
+                            # arc is 100% SAFE_CLEAR BEFORE dropping to MOVE_BACKWARD or PAUSED!
+                            tr_pl_sh = self._turn_reverse_traj_generator.generate_curving_candidate(
+                                Pose2D(0.0, 0.0, 0.0),
+                                direction=turn_dir,
+                                turning_radius_m=self.turning_radius_m,
+                                arc_length_m=0.16,
+                            )
+                            ev_pl_sh = self._turn_reverse_traj_generator.evaluate_candidate(
+                                turn_ptype,
+                                tr_pl_sh,
+                                snap_turn_check,
+                                margin=self.coverage_margin_m,
+                                turning_radius_m=self.turning_radius_m,
+                                now_monotonic=scan_timestamp_monotonic,
+                            )
+                            if self._is_candidate_eligible(ev_pl_sh):
+                                best_alt = ev_pl_sh
                         if safe_forward_instead_of_reverse and active_sub_eval is not None:
                             planned_cmd = "MOVE_FORWARD"
                             planned_action = "OBSTACLE_AVOIDING"
@@ -3685,6 +4715,36 @@ class NavigationController:
                             planned_action = "OBSTACLE_AVOIDING"
                             cov_info = self._cov_info_from_evaluated(best_alt, "FULL_SWEPT_PATH")
                         else:
+                            # Final-leg obstacle-adjacent finish arrival (fixes ORD_0241/0242 LEG_Y & ORD_0253/0254/0255 SINGLE_LEG):
+                            # If already within 0.25m of the destination plane and inward approach to
+                            # the exact target point is blocked by an obstacle, stop cleanly as TARGET_REACHED!
+                            final_leg_lat_tol_t = 1.00 if self.active_leg_phase == "LEG_Y" else 0.85
+                            if (
+                                (
+                                    self.active_leg_phase == "LEG_Y"
+                                    or (self.active_leg_phase == "SINGLE_LEG" and self.enable_global_path_planner and mline_len_m >= 0.80)
+                                )
+                                and s_cur >= (mline_len_m - 0.25)
+                                and abs(e_lat) <= final_leg_lat_tol_t
+                            ):
+                                self.arrival_reached = True
+                                self.command_in_progress = "REACHED"
+                                self.obstacle_state = "IDLE"
+                                self.active_bypass_lane_offset_m = None
+                                self.temporary_bypass_waypoint = None
+                                self._reset_stall_watchdog()
+                                self.frozen_target_x = target_x
+                                self.frozen_target_y = target_y
+                                return _ret(
+                                    "REACHED",
+                                    "TARGET_REACHED",
+                                    dist_to_target,
+                                    angle_err,
+                                    True,
+                                    min_dist,
+                                    False,
+                                    f"{self.active_leg_phase} destination reached beside obstacle (s={s_cur:.2f}/{mline_len_m:.2f}m, e_lat={e_lat:+.2f}m).",
+                                )
                             # Neither turn nor straight is clear -> attempt capped validated reverse escape!
                             if (
                                 (self.enable_reverse_navigation or self.enable_ultrasonic_reverse_escape)
@@ -3730,25 +4790,57 @@ class NavigationController:
                                             f"Backing away from wall/obstacle ({rev_disp_s11t:.2f}m/{max_rev_s11t:.2f}m) to clear turn.",
                                             stall_msg,
                                         )
-                            # Last-resort unfreeze guard (fixes ORD_0205 i=84..108 permanent STOP):
+                            # Last-resort unfreeze guard (fixes ORD_0205 i=84..108 & ORD_0256 i=254..327 permanent STOP):
                             # If reverse is blocked/capped and we are about to freeze at STOP, check
-                            # if an evaluated curved turn (`ev_l_t` / `ev_r_t`) is physically SAFE_CLEAR
-                            # and keeps heading < 85 deg from M-Line (non-backward). Prefer escaping
-                            # through verified open space over freezing forever!
+                            # if an evaluated curved turn (`ev_l_t` / `ev_r_t`, or 0.16m short-arc when
+                            # twisted backward) is physically SAFE_CLEAR. Prefer turning back toward
+                            # `psi_ref_deg`, falling back to any verified open turn over freezing forever!
                             unfreeze_cand: Optional[EvaluatedCandidate] = None
                             if (
                                 self.enable_corridor_bypass
-                                and abs(e_lat) <= 0.70
-                                and abs(psi_rel_deg) < 75.0
+                                and abs(e_lat) <= 1.25
                             ):
-                                for cand_u in (ev_l_t, ev_r_t):
-                                    if not self._is_candidate_eligible(cand_u):
-                                        continue
-                                    u_dth = math.degrees(cand_u.trajectory[-1].theta) if cand_u.trajectory else 0.0
-                                    u_end_rel = _angle_diff_deg(float(cart_pose["theta"]) + u_dth, psi_ref_deg)
-                                    if abs(u_end_rel) < 115.0:
-                                        unfreeze_cand = cand_u
-                                        break
+                                if abs(psi_rel_deg) < 75.0:
+                                    unfreeze_order = (
+                                        (ev_r_t, ev_l_t)
+                                        if (e_lat > 0.15 or psi_rel_deg > 10.0)
+                                        else (ev_l_t, ev_r_t)
+                                    )
+                                    for cand_u in unfreeze_order:
+                                        if not self._is_candidate_eligible(cand_u):
+                                            continue
+                                        u_dth = math.degrees(cand_u.trajectory[-1].theta) if cand_u.trajectory else 0.0
+                                        u_end_rel = _angle_diff_deg(float(cart_pose["theta"]) + u_dth, psi_ref_deg)
+                                        if abs(u_end_rel) < 115.0:
+                                            unfreeze_cand = cand_u
+                                            break
+                                elif self.enable_global_path_planner:
+                                    # Cart was twisted >= 75 deg (e.g. castor whip in ORD_0256 i=254..327):
+                                    # prefer turning back toward psi_ref_deg first, then either verified turn
+                                    # (full arc or 0.16m short arc) so we NEVER freeze in a corner forever!
+                                    prefer_right_back = bool(psi_rel_deg > 0.0)
+                                    back_order = (ev_r_t, ev_l_t) if prefer_right_back else (ev_l_t, ev_r_t)
+                                    for cand_u in back_order:
+                                        if self._is_candidate_eligible(cand_u):
+                                            unfreeze_cand = cand_u
+                                            break
+                                    if unfreeze_cand is None and self.turn_arc_length_m > 0.17:
+                                        sh_dirs = (
+                                            (("right", CandidatePathType.CURVING_RIGHT), ("left", CandidatePathType.CURVING_LEFT))
+                                            if prefer_right_back
+                                            else (("left", CandidatePathType.CURVING_LEFT), ("right", CandidatePathType.CURVING_RIGHT))
+                                        )
+                                        for sh_d, sh_pt in sh_dirs:
+                                            tr_u = self._turn_reverse_traj_generator.generate_curving_candidate(
+                                                Pose2D(0.0, 0.0, 0.0), direction=sh_d, turning_radius_m=self.turning_radius_m, arc_length_m=0.16
+                                            )
+                                            ev_u = self._turn_reverse_traj_generator.evaluate_candidate(
+                                                sh_pt, tr_u, snap_turn_check, margin=self.coverage_margin_m,
+                                                turning_radius_m=self.turning_radius_m, now_monotonic=scan_timestamp_monotonic
+                                            )
+                                            if self._is_candidate_eligible(ev_u):
+                                                unfreeze_cand = ev_u
+                                                break
                             if unfreeze_cand is not None:
                                 planned_cmd = (
                                     "TURN_LEFT"
@@ -4033,8 +5125,17 @@ class NavigationController:
             "action": action,
             "target_x": target_x,
             "target_y": target_y,
-            "original_target_x": target_x,
-            "original_target_y": target_y,
+            "original_target_x": (
+                self._leg_plan["original_mqtt_x"] if self._leg_plan is not None else target_x
+            ),
+            "original_target_y": (
+                self._leg_plan["original_mqtt_y"] if self._leg_plan is not None else target_y
+            ),
+            "active_leg_phase": self.active_leg_phase,
+            "is_on_final_leg": self.is_on_final_leg(),
+            "corner_target_heading_deg": (
+                self._leg_plan["y_heading_deg"] if self._leg_plan is not None else None
+            ),
             "temporary_bypass_waypoint": (
                 (self.temporary_bypass_waypoint.x, self.temporary_bypass_waypoint.y)
                 if self.temporary_bypass_waypoint is not None

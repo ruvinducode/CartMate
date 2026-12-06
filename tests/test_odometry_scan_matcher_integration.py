@@ -296,6 +296,42 @@ class TestOdometryScanMatcherIntegration(unittest.TestCase):
             self.assertAlmostEqual(pose["y"], wy, delta=0.025, msg=f"Y drifted on {cmd} seq={seq_idx}")
             self.assertAlmostEqual(pose["theta"], wth, delta=1.0, msg=f"Theta drifted on {cmd} seq={seq_idx}")
 
+    def test_resume_from_stop_and_single_rejected_match_preserve_pose(self):
+        """
+        Reproduces ORD_0243 odometry drift sources:
+        1. `STOP -> MOVE_BACKWARD` when a valid stationary `last_scan` already exists must
+           immediately match the first moving scan instead of throwing away real displacement.
+        2. A single transient bad scan match must preserve `last_scan` so the very next clean
+           scan recovers the full real displacement instead of dropping it permanently.
+        """
+        self.tracker.reset(x=0.0, y=0.0, theta=0.0)
+        # Seed baseline while STOPPED
+        self.tracker.update_from_scan(
+            self.baseline_scan, commanded_action="STOP", dt=0.13, is_executing=False, scan_sequence=1
+        )
+        # First tick resuming MOVE_BACKWARD (-0.08m) must NOT drop motion!
+        pts_rev = transform_robot_observation(self.room_points, dx=-0.08, dy=0.0, dtheta_deg=0.0)
+        scan_rev = cartesian_to_rplidar_format(pts_rev)
+        d_r, moving_r, pose_r = self.tracker.update_from_scan(
+            scan_rev, commanded_action="MOVE_BACKWARD", dt=0.15, is_executing=True, scan_sequence=2
+        )
+        self.assertTrue(moving_r, "First tick resuming from STOP dropped real reverse displacement!")
+        self.assertAlmostEqual(pose_r["x"], -0.08, delta=0.02)
+
+        # Transient corrupted scan (too few points -> rejected match) must NOT clobber last_scan!
+        bad_scan = [(15, 0.0, 2000.0), (15, 90.0, 2000.0)]
+        self.tracker.update_from_scan(
+            bad_scan, commanded_action="MOVE_BACKWARD", dt=0.15, is_executing=True, scan_sequence=3
+        )
+        # Next clean scan at -0.16m total recovers the full displacement from -0.08m -> -0.16m!
+        pts_rev2 = transform_robot_observation(self.room_points, dx=-0.16, dy=0.0, dtheta_deg=0.0)
+        scan_rev2 = cartesian_to_rplidar_format(pts_rev2)
+        _, moving_r2, pose_r2 = self.tracker.update_from_scan(
+            scan_rev2, commanded_action="MOVE_BACKWARD", dt=0.15, is_executing=True, scan_sequence=4
+        )
+        self.assertTrue(moving_r2)
+        self.assertAlmostEqual(pose_r2["x"], -0.16, delta=0.025)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -156,6 +156,7 @@ class CartMateMQTTClient:
         self,
         wp: Any,
         idx: int,
+        root_payload: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[str, str]]]:
         if not isinstance(wp, dict):
             return None, ("invalid_waypoint_type", f"Waypoint {idx} must be a JSON object/dict.")
@@ -214,6 +215,70 @@ class CartMateMQTTClient:
         if not isinstance(section_coords, dict):
             section_coords = {}
 
+        # Optional L-shaped / Manhattan turn & leg-distance metadata
+        # Supports snake_case and camelCase across waypoint, section_coords, shelf_coords, and root payload.
+        def _lookup_opt(*keys: str) -> Any:
+            for src in (wp, section_coords, shelf_coords, root_payload if isinstance(root_payload, dict) else None):
+                if isinstance(src, dict):
+                    for k in keys:
+                        if k in src and src[k] is not None:
+                            return src[k]
+            return None
+
+        raw_turn_dir = _lookup_opt("turn_direction", "turnDirection")
+        turn_direction: Optional[str] = None
+        if raw_turn_dir is not None:
+            if not isinstance(raw_turn_dir, str):
+                return None, ("invalid_turn_direction", f"Waypoint {idx} has invalid turn_direction={raw_turn_dir!r}.")
+            td_norm = raw_turn_dir.strip().upper()
+            if td_norm in ("", "NONE", "STRAIGHT"):
+                turn_direction = None
+            elif td_norm in ("LEFT", "L", "TURN_LEFT", "LEFT_SIDE"):
+                turn_direction = "LEFT"
+            elif td_norm in ("RIGHT", "R", "TURN_RIGHT", "RIGHT_SIDE"):
+                turn_direction = "RIGHT"
+            else:
+                return None, ("invalid_turn_direction", f"Waypoint {idx} turn_direction must be LEFT/RIGHT/NONE, got {raw_turn_dir!r}.")
+
+        raw_turn_angle = _lookup_opt("turn_angle", "turnAngle")
+        if raw_turn_angle is None:
+            if turn_direction in ("LEFT", "RIGHT"):
+                # Default turn angle when backend sends turn_angle=null (e.g. ORD_0230):
+                # use orientation_theta if valid (15..180 deg), else 90.0 deg.
+                turn_angle = abs(target_theta) if (15.0 <= abs(target_theta) <= 180.0) else 90.0
+            else:
+                turn_angle = 0.0
+        else:
+            if not _is_finite_number(raw_turn_angle):
+                return None, ("invalid_turn_angle", f"Waypoint {idx} has invalid turn_angle={raw_turn_angle!r}.")
+            turn_angle = float(raw_turn_angle)
+            if turn_angle < 0.0 or turn_angle > 180.0:
+                return None, ("invalid_turn_angle", f"Waypoint {idx} turn_angle={turn_angle} must be within [0, 180].")
+            if turn_direction in ("LEFT", "RIGHT") and turn_angle <= 1.0:
+                turn_angle = abs(target_theta) if (15.0 <= abs(target_theta) <= 180.0) else 90.0
+
+        raw_turn_seq = _lookup_opt("turn_sequence_position", "turnSequencePosition")
+        turn_sequence_position: Optional[str] = None
+        if raw_turn_seq is not None:
+            if not isinstance(raw_turn_seq, str):
+                return None, ("invalid_turn_sequence", f"Waypoint {idx} has invalid turn_sequence_position={raw_turn_seq!r}.")
+            ts_norm = raw_turn_seq.strip().upper()
+            turn_sequence_position = ts_norm if ts_norm else None
+
+        forward_distance_m: Optional[float] = None
+        raw_fwd = _lookup_opt("forward_distance_m", "forwardDistanceM")
+        if raw_fwd is not None:
+            if not _is_finite_number(raw_fwd) or float(raw_fwd) < 0.0 or float(raw_fwd) > self.max_coordinate_m:
+                return None, ("invalid_forward_distance", f"Waypoint {idx} has invalid forward_distance_m={raw_fwd!r}.")
+            forward_distance_m = float(raw_fwd)
+
+        lateral_distance_m: Optional[float] = None
+        raw_lat = _lookup_opt("lateral_distance_m", "lateralDistanceM")
+        if raw_lat is not None:
+            if not _is_finite_number(raw_lat) or float(raw_lat) < 0.0 or float(raw_lat) > self.max_coordinate_m:
+                return None, ("invalid_lateral_distance", f"Waypoint {idx} has invalid lateral_distance_m={raw_lat!r}.")
+            lateral_distance_m = float(raw_lat)
+
         waypoint_data: Dict[str, Any] = {
             "step": idx,
             "shelf_id": shelf_id,
@@ -223,6 +288,11 @@ class CartMateMQTTClient:
             "target_x": target_x,
             "target_y": target_y,
             "target_theta": target_theta,
+            "turn_direction": turn_direction,
+            "turn_angle": turn_angle,
+            "turn_sequence_position": turn_sequence_position,
+            "forward_distance_m": forward_distance_m,
+            "lateral_distance_m": lateral_distance_m,
             "items": list(raw_items),
             "product_id": wp.get("product_id"),
             "item_details": wp.get("item_details"),
@@ -315,7 +385,7 @@ class CartMateMQTTClient:
 
         validated_waypoints: List[Dict[str, Any]] = []
         for idx, wp in enumerate(waypoints_raw, start=1):
-            wp_data, err = self._validate_and_parse_waypoint(wp, idx)
+            wp_data, err = self._validate_and_parse_waypoint(wp, idx, root_payload=parsed)
             if err is not None:
                 self._record_rejection(err[0], err[1], order_id=order_id)
                 return
@@ -361,6 +431,12 @@ class CartMateMQTTClient:
                 f"   Coords -> X: {wp_data['target_x']}m | "
                 f"Y: {wp_data['target_y']}m | Theta: {wp_data['target_theta']}°"
             )
+            if wp_data.get("turn_direction"):
+                print(
+                    f"   Turn   -> {wp_data['turn_direction']} {wp_data.get('turn_angle', 90.0):.1f}° "
+                    f"({wp_data.get('turn_sequence_position') or 'AFTER_X_BEFORE_Y'}) | "
+                    f"Fwd={wp_data.get('forward_distance_m')}m Lat={wp_data.get('lateral_distance_m')}m"
+                )
             print(f"   Items  -> [{items_str}]")
             print("--------------------------------------------------")
         print(f"🚀 Total Waypoints Processed: {len(validated_waypoints)}")

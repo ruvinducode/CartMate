@@ -160,6 +160,7 @@ class LidarOdometryTracker:
         self.last_update_match_valid: bool = False
         self.last_match_source: str = "NONE"
         self._transient_ack_loss_dt: float = 0.0
+        self._consecutive_failed_matches: int = 0
 
     def reset(self, x: float = 0.0, y: float = 0.0, theta: float = 0.0):
         """Resets tracker state and coordinate baseline."""
@@ -185,6 +186,7 @@ class LidarOdometryTracker:
         self.last_update_match_valid = False
         self.last_match_source = "NONE"
         self._transient_ack_loss_dt = 0.0
+        self._consecutive_failed_matches = 0
 
     def get_pose(self) -> Dict[str, float]:
         """Returns standard CartMate pose dictionary."""
@@ -500,7 +502,16 @@ class LidarOdometryTracker:
             and self.last_scan is not None
             and len(self.last_scan) >= 15
         )
-        if prev_action != commanded_action and not is_moving_transition:
+        # Also match immediately on STOP/IDLE -> MOVING when a valid stationary baseline
+        # scan (`self.last_scan`) already exists (fixes ORD_0243 motion loss on pause/resume
+        # cycles while preserving 100% zero-drift stationary freeze!).
+        is_resume_from_stop = bool(
+            prev_action in ("IDLE", "STOP")
+            and commanded_action in moving_actions
+            and self.last_scan is not None
+            and len(self.last_scan) >= 15
+        )
+        if prev_action != commanded_action and not is_moving_transition and not is_resume_from_stop:
             self._transient_ack_loss_dt = 0.0
             self.last_action = commanded_action
             if scan_data is not None and len(scan_data) >= 15:
@@ -519,7 +530,7 @@ class LidarOdometryTracker:
         self._transient_ack_loss_dt = 0.0
 
         # Sector displacement (used for fallback or longitudinal assistance)
-        sector_delta = None if is_moving_transition else self._compute_sector_displacement(f_med, r_med)
+        sector_delta = None if (is_moving_transition or is_resume_from_stop) else self._compute_sector_displacement(f_med, r_med)
 
         delta_forward = 0.0
         used_scan_matcher = False
@@ -535,18 +546,18 @@ class LidarOdometryTracker:
         )
 
         if can_match:
-            # Kinematic initial guess to accelerate ICP convergence (neutral guess on
-            # MOVING -> MOVING transitions while motors switch/decelerate).
-            if is_moving_transition:
+            # Realistic CartMate kinematic initial guess to accelerate ICP convergence even
+            # across faster turns or longer dt ticks (neutral guess on transitions/resumes).
+            if is_moving_transition or is_resume_from_stop:
                 guess = (0.0, 0.0, 0.0)
             elif commanded_action == "MOVE_FORWARD":
-                guess = (0.15 * effective_dt, 0.0, 0.0)
+                guess = (0.48 * effective_dt, 0.0, 0.0)
             elif commanded_action == "MOVE_BACKWARD":
-                guess = (-0.15 * effective_dt, 0.0, 0.0)
+                guess = (-0.38 * effective_dt, 0.0, 0.0)
             elif commanded_action == "TURN_LEFT":
-                guess = (0.0, 0.0, 20.0 * effective_dt)
+                guess = (0.36 * effective_dt, 0.0, 48.0 * effective_dt)
             elif commanded_action == "TURN_RIGHT":
-                guess = (0.0, 0.0, -20.0 * effective_dt)
+                guess = (0.36 * effective_dt, 0.0, -48.0 * effective_dt)
             else:
                 guess = (0.0, 0.0, 0.0)
 
@@ -675,8 +686,22 @@ class LidarOdometryTracker:
         # ---------------------------------------------------------------------
         # 5. Baseline State Update
         # ---------------------------------------------------------------------
-        if scan_data is not None and len(scan_data) >= 15:
-            self.last_scan = scan_data
+        # Preserve `last_scan` across a single transient rejected match during active
+        # motion so one noisy/glitched revolution (ORD_0243 i=166/252) does not erase
+        # real displacement; re-seed normally on valid matches or >=2 consecutive misses.
+        if used_scan_matcher:
+            self._consecutive_failed_matches = 0
+            if scan_data is not None and len(scan_data) >= 15:
+                self.last_scan = scan_data
+        else:
+            self._consecutive_failed_matches += 1
+            if (
+                self._consecutive_failed_matches >= 2
+                and scan_data is not None
+                and len(scan_data) >= 15
+            ):
+                self.last_scan = scan_data
+                self._consecutive_failed_matches = 0
         if scan_sequence is not None:
             self.last_processed_scan_seq = scan_sequence
         if f_med is not None: self.last_front_dist = f_med

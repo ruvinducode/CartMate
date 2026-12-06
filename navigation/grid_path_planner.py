@@ -52,8 +52,8 @@ class GridPathPlanner:
     def __init__(
         self,
         resolution_m: float = 0.05,
-        hard_inflation_m: float = 0.28,
-        soft_inflation_m: float = 0.35,
+        hard_inflation_m: float = 0.26,
+        soft_inflation_m: float = 0.33,
         mline_weight: float = 1.50,
         soft_cost_weight: float = 0.85,
         max_lidar_range_m: float = 5.5,

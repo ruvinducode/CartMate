@@ -82,12 +82,18 @@ def handle_order_and_waypoint_transition(
         if hasattr(lidar_mapper, "aligned_shelves"):
             lidar_mapper.aligned_shelves.clear()
         target_wp = waypoints[0]
-        nav_controller.reset_target(target_wp["target_x"], target_wp["target_y"], now=now)
+        try:
+            nav_controller.reset_target(target_wp["target_x"], target_wp["target_y"], now=now, waypoint=target_wp)
+        except TypeError:
+            nav_controller.reset_target(target_wp["target_x"], target_wp["target_y"], now=now)
         transition_event = "NEW_ORDER"
     elif current_waypoint_index != last_wp_idx:
         last_wp_idx = current_waypoint_index
         target_wp = waypoints[current_waypoint_index]
-        nav_controller.reset_target(target_wp["target_x"], target_wp["target_y"], now=now)
+        try:
+            nav_controller.reset_target(target_wp["target_x"], target_wp["target_y"], now=now, waypoint=target_wp)
+        except TypeError:
+            nav_controller.reset_target(target_wp["target_x"], target_wp["target_y"], now=now)
         shelf_verifier.reset()
         transition_event = "NEXT_WAYPOINT"
 
@@ -181,6 +187,7 @@ class AcceptanceTestRecorder:
         target_x: float,
         target_y: float,
         initial_pose: dict,
+        turn_plan: dict = None,
     ) -> None:
         self.finalize(
             final_state="SUPERSEDED_BY_NEW_ORDER",
@@ -190,6 +197,8 @@ class AcceptanceTestRecorder:
         self._order_id = str(order_id)
         self._initial_pose = dict(initial_pose)
         self._destination = {"x": float(target_x), "y": float(target_y), "shelf_id": str(shelf_id)}
+        if isinstance(turn_plan, dict):
+            self._destination["turn_plan"] = dict(turn_plan)
         self._cumulative_progress_m = 0.0
         self._finalized = False
         safe_id = "".join(c if (c.isalnum() or c in ("-", "_")) else "_" for c in self._order_id)
@@ -226,11 +235,12 @@ class AcceptanceTestRecorder:
         lidar_health: dict,
         ultrasonic_health: dict,
         stop_reason: str = "",
+        active_leg_phase: str = None,
     ) -> None:
         if self._file is None or self._finalized:
             return
         self._cumulative_progress_m += max(0.0, float(delta_moved_m))
-        self._write_record({
+        rec = {
             "event": "CYCLE",
             "timestamp": time.time(),
             "order_id": self._order_id,
@@ -247,7 +257,10 @@ class AcceptanceTestRecorder:
             "lidar_health": lidar_health,
             "ultrasonic_health": ultrasonic_health,
             "stop_reason": stop_reason,
-        })
+        }
+        if active_leg_phase is not None:
+            rec["active_leg_phase"] = active_leg_phase
+        self._write_record(rec)
 
     def finalize(self, *, final_state: str, stop_reason: str, final_pose: dict) -> None:
         if self._file is None:
@@ -429,9 +442,13 @@ def format_navigation_diagnostics(
         and shelf_hint.get("hint_y") is not None
     ):
         hint_part = f" [Hint=({shelf_hint['hint_x']:.2f}m,{shelf_hint['hint_y']:.2f}m)]"
+    leg_phase = diag.get("active_leg_phase", "SINGLE_LEG")
+    leg_tag = f" [{leg_phase}]" if leg_phase and leg_phase != "SINGLE_LEG" else ""
+    disp_tx = diag.get("target_x", eff_target_x)
+    disp_ty = diag.get("target_y", eff_target_y)
     line1 = (
-        f"📍 Goal [{wp_index + 1}/{total_waypoints}] -> {shelf_id}{confirm_tag} "
-        f"| Target=({eff_target_x:.2f}m,{eff_target_y:.2f}m){hint_part} "
+        f"📍 Goal [{wp_index + 1}/{total_waypoints}] -> {shelf_id}{confirm_tag}{leg_tag} "
+        f"| Target=({disp_tx:.2f}m,{disp_ty:.2f}m){hint_part} "
         f"| Pose=({pose['x']:.2f}m,{pose['y']:.2f}m,{pose['theta']:.1f}°) "
         f"| Dist={diag.get('dist_to_target', 0.0):.2f}m Err={diag.get('angle_err_deg', 0.0):.1f}° "
         f"| State={current_action} Cmd={cmd} Ack={ack_part} PhysMoved={bool(is_moving)}(d={delta_moved:.3f}m)"
@@ -957,6 +974,7 @@ def main():
             straight_distance_m=config.RUNTIME_STRAIGHT_LOOKAHEAD_M,
             turning_radius_m=config.RUNTIME_TURNING_RADIUS_M,
             turn_arc_length_m=config.RUNTIME_TURN_ARC_LENGTH_M,
+            coverage_margin_m=config.RUNTIME_COVERAGE_MARGIN_M,
             ultrasonic_health_monitor=getattr(arduino, "ultrasonic_health", None),
             enable_reverse_navigation=config.ENABLE_REVERSE_NAVIGATION,
             enable_ultrasonic_avoidance=config.ULTRASONIC_AVOIDANCE_ENABLED,
@@ -1146,6 +1164,13 @@ def main():
                         target_x=first_wp["target_x"],
                         target_y=first_wp["target_y"],
                         initial_pose={"x": 0.0, "y": 0.0, "theta": 0.0},
+                        turn_plan={
+                            "turn_direction": first_wp.get("turn_direction"),
+                            "turn_angle": first_wp.get("turn_angle"),
+                            "turn_sequence_position": first_wp.get("turn_sequence_position"),
+                            "forward_distance_m": first_wp.get("forward_distance_m"),
+                            "lateral_distance_m": first_wp.get("lateral_distance_m"),
+                        },
                     )
                     print(f"🔊 [ORDER {current_order_id}] {format_ultrasonic_status(us_data, us_health)}")
 
@@ -1341,10 +1366,16 @@ def main():
                     )
 
                     # Zero-lag arrival stop: if this moving step just crossed into `reach_tolerance`
-                    # under reliable localization, send `REACHED` on this exact cycle instead of
-                    # coasting an extra loop tick past the target distance!
+                    # on the FINAL leg (never prematurely during LEG_X or CORNER_TURN!) under reliable
+                    # localization, send `REACHED` on this exact cycle instead of coasting an extra
+                    # loop tick past the target distance!
+                    on_final_leg = bool(
+                        not hasattr(nav_controller, "is_on_final_leg")
+                        or nav_controller.is_on_final_leg()
+                    )
                     if (
                         cmd in ("MOVE_FORWARD", "TURN_LEFT", "TURN_RIGHT", "MOVE_BACKWARD")
+                        and on_final_leg
                         and not diag.get("mission_aborted")
                         and not diag.get("comm_fault_triggered")
                         and not has_long_uncertainty
@@ -1356,8 +1387,8 @@ def main():
                         nav_controller.obstacle_state = "IDLE"
                         nav_controller.active_bypass_lane_offset_m = None
                         nav_controller.temporary_bypass_waypoint = None
-                        nav_controller.frozen_target_x = eff_target_x
-                        nav_controller.frozen_target_y = eff_target_y
+                        nav_controller.frozen_target_x = float(diag.get("target_x", eff_target_x))
+                        nav_controller.frozen_target_y = float(diag.get("target_y", eff_target_y))
                         ack = arduino.send_command("REACHED")
                         cmd = "REACHED"
                         current_action = "TARGET_REACHED"
@@ -1421,6 +1452,7 @@ def main():
                             if diag.get("mission_aborted")
                             else (diag.get("obstacle_reason") if cmd in ("STOP", "EMERGENCY_STOP") else "")
                         ),
+                        active_leg_phase=diag.get("active_leg_phase"),
                     )
                     if diag.get("mission_aborted"):
                         acceptance_recorder.finalize(
